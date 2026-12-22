@@ -24,6 +24,7 @@ python tests/smoke_test.py
 python tests/perf_test.py 5000
 
 # Regenerate the ReqIF spec of ReqDesk itself (edit the SPEC/TESTS lists in the script).
+# Anforderungen/ is local only (git-ignored, removed from the repo history) - never commit it.
 # New entries must also be listed in NACHTRAG / NACHTRAG_TESTS so existing items keep their IDs.
 python Anforderungen/erzeuge_reqif.py
 ```
