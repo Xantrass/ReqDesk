@@ -216,6 +216,12 @@
       return true;
     },
 
+    /** Bilder, die nicht im Text stehen, als Vorschauleiste unter dem Element. */
+    looseHtml(it) {
+      const loose = RD.looseAtts(it);
+      return loose.length ? `<div class="att-strip">${loose.map((a) => `<img class="att-img" src="/api/attachments/${a.id}" data-att="${a.id}" alt="${esc(a.name)}" title="${esc(a.name)}" loading="lazy">`).join("")}</div>` : "";
+    },
+
     itemHtml(it, nums, linkCount, suspect) {
       const lk = S.locks.get(it.id);
       const foreign = lk && lk.user_id !== S.user.id;
@@ -238,6 +244,7 @@
       return `<div class="${cls} req" data-id="${it.id}" id="wi-${it.id}" style="border-left-color:${esc(RD.typeColor(it.type))}">
         ${grip}<div class="line1"><span class="key">${esc(it.key)}</span><span class="ttl">${esc(it.title) || '<span class="muted">(ohne Titel)</span>'}</span></div>
         ${it.description ? `<div class="body md">${RD.md(it.description)}</div>` : ""}
+        ${this.looseHtml(it)}
         <div class="meta">${RD.typeBadge(it.type)}${RD.shownFields().filter((f) => it.fields[f.id]).map((f) => `<span class="badge" title="${esc(f.name)}">${esc(it.fields[f.id])}</span>`).join("")}${RD.statusBadge(it.status)}${RD.prioBadge(it.priority)}
           ${linkCount ? `<span class="badge" title="Links">⇄ ${linkCount}</span>` : ""}
           ${suspect ? `<span class="badge suspect" title="Verdächtige Links – verlinktes Element wurde geändert">⚠ ${suspect}</span>` : ""}
@@ -312,7 +319,15 @@
         e.dataTransfer.setDragImage(wi, 12, 12);
         requestAnimationFrame(() => this.drag && this.drag.ids.forEach((x) => { const el = RD.$("#wi-" + x); if (el) el.classList.add("dragging"); }));
       };
+      const isFiles = (e) => !this.drag && e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+      const fileTarget = (e) => { const wi = e.target.closest && e.target.closest(".wi.req"); return wi && !e.target.closest(".inline-edit") ? wi : null; };
       paper.ondragover = (e) => {
+        if (isFiles(e)) {
+          const wi = fileTarget(e);
+          RD.$$(".wi.file-over").forEach((x) => { if (x !== wi) x.classList.remove("file-over"); });
+          if (wi) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; wi.classList.add("file-over"); }
+          return;
+        }
         if (!this.drag) return;
         const t = this.dropTarget(e);
         clear();
@@ -320,8 +335,22 @@
         e.preventDefault(); e.dataTransfer.dropEffect = "move";
         t.el.classList.add(t.before ? "drop-before" : "drop-after");
       };
-      paper.ondragleave = (e) => { if (!paper.contains(e.relatedTarget)) clear(); };
+      paper.ondragleave = (e) => { if (!paper.contains(e.relatedTarget)) { clear(); RD.$$(".wi.file-over").forEach((x) => x.classList.remove("file-over")); } };
       paper.ondrop = (e) => {
+        if (isFiles(e)) {
+          RD.$$(".wi.file-over").forEach((x) => x.classList.remove("file-over"));
+          const wi = fileTarget(e), files = RD.imageFiles(e.dataTransfer);
+          if (!wi || !files.length) return;
+          e.preventDefault();
+          const id = +wi.dataset.id;
+          RD.uploadImages(id, files).then((atts) => {
+            if (!atts.length) return;
+            RD.toast(`${S.byId.get(id).key}: ${atts.length === 1 ? "Bild angehängt" : atts.length + " Bilder angehängt"}`, "ok");
+            RD.reloadAtts(id);
+            if (RD.panel.itemId === id) RD.panel.refreshAfterLink(true);
+          });
+          return;
+        }
         if (!this.drag) return;
         e.preventDefault();
         const t = this.dropTarget(e), drag = this.drag;
@@ -422,6 +451,7 @@
           <select data-e="priority" class="${isH ? "hidden" : ""}">${RD.optionsHtml(cfg.priorities, it.priority, "Priorität —")}</select>
           ${RD.shownFields().filter((f) => f.type === "enum").map((f) => `<select data-ef="${esc(f.id)}" title="${esc(f.name)}" class="${RD.fieldFor(f, it.type) ? "" : "hidden"}"><option value="">${esc(f.name)} —</option>${(f.options || []).map((o) => `<option ${o === it.fields[f.id] ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`).join("")}
           <button class="btn sm ghost" data-e-a="flow" title="Flowchart-Vorlage (Mermaid) in die Beschreibung einfügen">＋ Flowchart</button>
+          <button class="btn sm ghost" data-e-a="img" title="Bild hochladen und in die Beschreibung einfügen (auch per Strg+V oder Hineinziehen)">＋ Bild</button>
           <span class="small muted hidden" data-textlock>🔒 Text gesperrt – zum Ändern zuerst den Status wechseln</span>
           <span class="small muted">Strg+Enter speichern · Esc abbrechen</span>
           <span class="right"></span>
@@ -441,10 +471,19 @@
         box.querySelector("[data-textlock]").classList.toggle("hidden", !locked);
         box.querySelectorAll("[data-e=title],[data-e=description]").forEach((i) => { i.readOnly = locked; });
         box.querySelector("[data-e-a=flow]").classList.toggle("hidden", locked);
+        box.querySelector("[data-e-a=img]").classList.toggle("hidden", locked);
       };
       box.querySelector("[data-e=status]").onchange = applyTextLock;
       applyTextLock();
       box.querySelector("[data-e-a=flow]").onclick = () => RD.insertText(box.querySelector("[data-e=description]"), RD.DIAGRAM_TEMPLATE);
+      const descTa = box.querySelector("[data-e=description]");
+      RD.bindImageInput(descTa, id);
+      box.querySelector("[data-e-a=img]").onclick = async () => {
+        const files = await RD.pickFile("image/png,image/jpeg,image/gif,image/webp", true);
+        if (!files || !files.length) return;
+        const atts = await RD.uploadImages(id, files);
+        if (atts.length) RD.insertText(descTa, atts.map(RD.imageMd).join("\n") + "\n");
+      };
       box.querySelector("[data-e-a=save]").onclick = () => this.saveInline();
       box.querySelector("[data-e-a=cancel]").onclick = () => this.cancelInline();
       box.onkeydown = (e) => {

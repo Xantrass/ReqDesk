@@ -23,7 +23,8 @@ python tests/smoke_test.py
 # Load test with N items
 python tests/perf_test.py 5000
 
-# Regenerate the ReqIF spec of ReqDesk itself (edit the SPEC/TESTS lists in the script)
+# Regenerate the ReqIF spec of ReqDesk itself (edit the SPEC/TESTS lists in the script).
+# New entries must also be listed in NACHTRAG / NACHTRAG_TESTS so existing items keep their IDs.
 python Anforderungen/erzeuge_reqif.py
 ```
 
@@ -41,7 +42,8 @@ There is no linter and no way to run a single test: `smoke_test.py` is one seque
   - Every write calls `note_change(...)` (in-memory change log polled by clients) and writes `history` rows with old/new values; version restore and the trash rely on that.
   - Items: `key` like `LM-42` (project prefix + `num`), `level` + `sort` define position/outline inside a `document_id`; headings are items of type `heading`. `version` is the optimistic-concurrency counter (409 on stale save). Per-item edit locks expire after 90 s. Statuses can lock title/description (`_check_text_lock`).
   - Deletes go to the `trash` table (items with links, comments, baselines) in the same transaction and can be restored with the original keys.
-- `exchange.py` — import/export: CSV, ReqDesk-JSON (lossless), ReqIF/ReqIFz, HTML, Markdown, demo project, plus the ReqIF *diff/apply* flow (`reqif_preview` stores a pending token, `reqif_apply` applies the selected changes; items are matched via `fields.reqif_id` / `fields.reqif_oid`). Contains its own Markdown→HTML (`md_to_html`) and XHTML→Markdown converters; round-trips must not produce spurious diffs (`_norm_desc`).
+  - Images live as BLOBs in `attachments` (`item_id` without FK). Deleting an item leaves its images in place so a trash restore (same item id) reconnects them; `purge_trash` removes them. Descriptions embed them as `![alt](anhang:ID)`; IDs are never reused, so `/api/attachments/<id>` is served `immutable`. Status text locks also block adding/removing images.
+- `exchange.py` — import/export: CSV, ReqDesk-JSON (lossless), ReqIF/ReqIFz, HTML, Markdown, demo project, plus the ReqIF *diff/apply* flow (`reqif_preview` stores a pending token, `reqif_apply` applies the selected changes; items are matched via `fields.reqif_id` / `fields.reqif_oid`). Contains its own Markdown→HTML (`md_to_html`) and XHTML→Markdown converters; round-trips must not produce spurious diffs (`_norm_desc`). Images go into ReqIFz archives as `<xhtml:object>`; the diff compares them by SHA-1 (`bild:<sha>`), and images not embedded in text travel in a `div.reqdesk-anhaenge`. Item matching (`_match_mode`) picks key-first or stored-ReqIF-id-first per file, because a re-imported project can reuse the same prefix with different numbering.
 - `diagram.py` — Mermaid flowchart subset → SVG, no external libs. Used by the `/api/diagram` endpoint and by HTML exports.
 
 **Frontend (`static/`, Vanilla JS, no modules)**

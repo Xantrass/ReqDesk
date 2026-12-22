@@ -53,6 +53,10 @@ window.RD = window.RD || {};
     s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/(^|[^*\w])\*(?!\s)(.+?)(?<!\s)\*(?![*\w])/g, "$1<em>$2</em>");
     s = s.replace(/~~(.+?)~~/g, "<del>$1</del>");
+    // Bilder des Projekts; nicht (mehr) vorhandene als Platzhalter, auch wenn der Browser sie noch zwischengespeichert hat
+    s = s.replace(/!\[([^\]]*)\]\(anhang:(\d+)\)/g, (m, alt, id) => (RD.S.attachments && !RD.S.attachments.some((a) => a.id === +id))
+      ? `<span class="att-missing" title="Bild nicht mehr vorhanden">🖼 Bild fehlt${alt ? ": " + alt : ""}</span>`
+      : `<img class="att-img" alt="${alt}" title="${alt}" src="/api/attachments/${id}" data-att="${id}" loading="lazy">`);
     s = s.replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+|data:image\/[a-z+]+;base64,[A-Za-z0-9+/=]+)\)/g, '<img alt="$1" src="$2">');
     s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
     s = s.replace(/\[\[([A-Za-z][A-Za-z0-9_]*-\d+)\]\]/g, '<a href="#/item/$1" class="key">$1</a>');
@@ -78,6 +82,92 @@ window.RD = window.RD || {};
     return `<div class="diagram" data-src="${esc(src)}">${diagramBody(src, diagrams.get(src))}</div>`;
   };
   RD.DIAGRAM_TEMPLATE = "```mermaid\nflowchart LR\n    A([Start]) -->|Text| B[Schritt]\n    B --> C{Entscheidung}\n    C -->|ja| D[(Datenbank)]\n    C -->|nein| E([Ende])\n```\n";
+  // ---------------------------------------------------------------- Bilder
+  RD.IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+  const MAX_SIDE = 2400;
+  /** Sehr große Fotos vor dem Hochladen verkleinern (GIF bleibt unverändert, Bildschirmfotos bleiben PNG). */
+  async function shrink(file) {
+    if (file.type === "image/gif" || !window.createImageBitmap) return file;
+    let bmp;
+    try { bmp = await createImageBitmap(file); } catch (e) { return file; }
+    const f = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+    if (f >= 1 && file.size < 3 * 1024 * 1024) { bmp.close(); return file; }
+    const cv = document.createElement("canvas");
+    cv.width = Math.round(bmp.width * f); cv.height = Math.round(bmp.height * f);
+    cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height); bmp.close();
+    const type = file.type === "image/png" ? "image/png" : "image/jpeg";
+    const blob = await new Promise((r) => cv.toBlob(r, type, 0.9));
+    return blob && blob.size < file.size ? blob : file;
+  }
+  const stamp = () => { const d = new Date(), p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; };
+  /** Lädt Bilder an ein Element hoch und gibt die gespeicherten Bilder zurück. */
+  RD.uploadImages = async function (itemId, files) {
+    const out = [];
+    for (const file of files) {
+      if (!RD.IMAGE_TYPES.includes(file.type)) { RD.toast(`${file.name || "Datei"}: nur PNG, JPEG, GIF und WebP`, "err"); continue; }
+      const name = file.name && !/^image\.\w+$/i.test(file.name) ? file.name : `Bild-${stamp()}.${file.type.split("/")[1].replace("jpeg", "jpg")}`;
+      try {
+        const body = await shrink(file);
+        const a = await RD.api("POST", `/api/items/${itemId}/attachments?name=${encodeURIComponent(name)}`, undefined, { raw: body });
+        out.push(a);
+        if (RD.S.attachments && RD.S.byId && RD.S.byId.has(itemId)) RD.S.attachments.push(a);
+      } catch (e) { RD.fail(e); }
+    }
+    return out;
+  };
+  RD.imageMd = (a) => `![${String(a.name).replace(/\.\w+$/, "").replace(/[\[\]]/g, "")}](anhang:${a.id})`;
+  const imageFiles = (dt) => (dt ? Array.from(dt.files || []).filter((f) => RD.IMAGE_TYPES.includes(f.type)) : []);
+  /** Einfügen (Strg+V) und Hineinziehen von Bildern in ein Textfeld: hochladen und als Verweis an der Cursorstelle einsetzen. */
+  RD.bindImageInput = function (ta, itemId, after) {
+    const take = async (files) => {
+      if (ta.readOnly) { RD.toast("Der Text ist gesperrt", "err"); return; }
+      const keep = ta.selectionStart;
+      const atts = await RD.uploadImages(itemId, files);
+      if (!atts.length) return;
+      ta.setSelectionRange(keep, keep);
+      RD.insertText(ta, atts.map(RD.imageMd).join("\n") + "\n");
+      if (after) after(atts);
+    };
+    ta.addEventListener("paste", (e) => { const f = imageFiles(e.clipboardData); if (f.length) { e.preventDefault(); take(f); } });
+    ta.addEventListener("dragover", (e) => { if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { e.preventDefault(); e.stopPropagation(); } });
+    ta.addEventListener("drop", (e) => { const f = imageFiles(e.dataTransfer); if (f.length) { e.preventDefault(); e.stopPropagation(); take(f); } });
+  };
+  RD.imageFiles = imageFiles;
+  /** Großansicht eines Bildes; mit Liste blättern ←/→. */
+  RD.lightbox = function (id, list) {
+    list = list && list.length ? list : [{ id, name: "" }];
+    let i = Math.max(0, list.findIndex((a) => +a.id === +id));
+    const box = document.createElement("div");
+    box.className = "lightbox";
+    const show = () => {
+      const a = list[i];
+      box.innerHTML = `<img src="/api/attachments/${a.id}" alt="${esc(a.name)}">
+        <div class="lb-bar"><span>${esc(a.name)}${list.length > 1 ? ` · ${i + 1}/${list.length}` : ""}</span>
+          <a class="btn sm" href="/api/attachments/${a.id}?download=1">⭳ Herunterladen</a>
+          <button class="btn sm" data-lb="close">Schließen</button></div>`;
+    };
+    const close = () => { box.remove(); document.removeEventListener("keydown", key, true); };
+    const key = (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+      else if (e.key === "ArrowRight" && list.length > 1) { i = (i + 1) % list.length; show(); }
+      else if (e.key === "ArrowLeft" && list.length > 1) { i = (i + list.length - 1) % list.length; show(); }
+    };
+    box.onclick = (e) => { if (e.target === box || e.target.closest("[data-lb=close]")) close(); };
+    show(); document.body.appendChild(box); document.addEventListener("keydown", key, true);
+  };
+  // Bilder im Text: Klick öffnet die Großansicht, fehlende Bilder werden als Platzhalter gezeigt
+  document.addEventListener("click", (e) => {
+    const img = e.target.closest && e.target.closest("img.att-img");
+    if (!img || img.closest(".inline-edit") || e.defaultPrevented) return;
+    e.preventDefault(); e.stopPropagation();
+    const scope = img.closest(".wi, .panel, .modal, .md") || document;
+    RD.lightbox(img.dataset.att, RD.$$("img.att-img:not(.broken)", scope).map((x) => ({ id: x.dataset.att, name: x.alt })));
+  }, true);
+  document.addEventListener("error", (e) => {
+    const t = e.target;
+    if (t && t.tagName === "IMG" && t.classList.contains("att-img")) { t.classList.add("broken"); t.title = "Bild nicht mehr vorhanden" + (t.alt ? ": " + t.alt : ""); }
+  }, true);
+
   RD.insertText = function (ta, text) {
     const p = ta.selectionStart; const pre = p && ta.value[p - 1] !== "\n" ? "\n\n" : "";
     ta.setRangeText(pre + text, p, ta.selectionEnd, "end"); ta.dispatchEvent(new Event("input", { bubbles: true })); ta.focus();
@@ -121,7 +211,7 @@ window.RD = window.RD || {};
     return out.join("");
   };
   RD.plain = (text, n) => {
-    const t = String(text || "").replace(/```\s*mermaid[\s\S]*?```/gi, " [Diagramm] ").replace(/:?-{3,}:?/g, " ").replace(/[#*`>|_~\[\]]/g, "").replace(/\s+/g, " ").trim();
+    const t = String(text || "").replace(/```\s*mermaid[\s\S]*?```/gi, " [Diagramm] ").replace(/!\[[^\]]*\]\([^)\s]*\)/g, " [Bild] ").replace(/:?-{3,}:?/g, " ").replace(/[#*`>|_~\[\]]/g, "").replace(/\s+/g, " ").trim();
     return n && t.length > n ? t.slice(0, n) + "…" : t;
   };
 
@@ -313,12 +403,14 @@ window.RD = window.RD || {};
   };
 
   // ---------------------------------------------------------------- Datei lesen
-  RD.pickFile = (accept) => new Promise((resolve) => {
+  /** Dateiauswahl; mit multiple eine Liste. */
+  RD.pickFile = (accept, multiple) => new Promise((resolve) => {
     const inp = document.createElement("input");
-    inp.type = "file"; inp.accept = accept || "";
-    inp.onchange = () => resolve(inp.files[0] || null);
+    inp.type = "file"; inp.accept = accept || ""; inp.multiple = !!multiple;
+    inp.onchange = () => resolve(multiple ? Array.from(inp.files) : inp.files[0] || null);
     inp.click();
   });
+  RD.fmtSize = (n) => (n < 1024 ? n + " B" : n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1).replace(".", ",") + " MB");
 
   RD.downloadText = (name, text, type) => {
     const blob = new Blob([text], { type: type || "text/plain;charset=utf-8" });

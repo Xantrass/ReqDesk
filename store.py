@@ -5,8 +5,11 @@ import datetime
 import hashlib
 import hmac
 import json
+import os
+import re
 import secrets
 import sqlite3
+import struct
 import threading
 import time
 
@@ -174,6 +177,22 @@ CREATE TABLE IF NOT EXISTS views(
   created_at TEXT NOT NULL,
   UNIQUE(project_id, name)
 );
+CREATE TABLE IF NOT EXISTS attachments(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  item_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  sha1 TEXT NOT NULL,
+  data BLOB NOT NULL,
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_item ON attachments(item_id);
+CREATE INDEX IF NOT EXISTS attachments_project ON attachments(project_id);
 """
 
 # Anforderungsart nach IREB. "for": nur bei diesen Typen; "show": Badge/Schnellauswahl im Dokument
@@ -993,6 +1012,7 @@ def item_detail(iid):
                   i.status, i.project_id FROM links l JOIN items i ON i.id=l.source_id WHERE l.target_id=?
            ORDER BY l.role, i.num""", (iid,))]
     d["comments"] = [dict(x) for x in q("SELECT * FROM comments WHERE item_id=? ORDER BY id", (iid,))]
+    d["attachments"] = list_attachments(item_id=iid)
     d["history"] = []
     for h in q("SELECT * FROM history WHERE item_id=? ORDER BY id DESC LIMIT 200", (iid,)):
         hd = dict(h)
@@ -1053,7 +1073,11 @@ def _trash(c, pid, rows, user, document=None, members=()):
                 links[l["id"]] = dict(l)
         comments += [dict(x) for x in c.execute(
             "SELECT * FROM comments WHERE item_id IN (%s) ORDER BY id" % marks, part)]
-    data = {"items": [dict(r) for r in rows], "links": list(links.values()), "comments": comments}
+    atts = []
+    for part in _chunks(list(ids)):
+        atts += [r[0] for r in c.execute("SELECT id FROM attachments WHERE item_id IN (%s)" % ",".join("?" * len(part)), part)]
+    # Bilder bleiben in ihrer Tabelle liegen und hängen nach dem Zurückholen wieder am Element (gleiche ID)
+    data = {"items": [dict(r) for r in rows], "links": list(links.values()), "comments": comments, "attachments": atts}
     if document:
         did = document["id"]
         data["document"] = document
@@ -1062,7 +1086,7 @@ def _trash(c, pid, rows, user, document=None, members=()):
         kind, label = "document", document["name"]
     else:
         # leere, gerade erst angelegte Elemente nicht aufheben
-        if not links and not comments and not any(r["title"] or r["description"] for r in rows):
+        if not links and not comments and not atts and not any(r["title"] or r["description"] for r in rows):
             return None
         data["runs"] = []
         for did in {r["document_id"] for r in rows if r["document_id"]}:
@@ -1196,9 +1220,17 @@ def _hand_over_link(c, link, key):
 
 def purge_trash(pid=None, tid=None):
     with tx() as c:
-        if tid is not None:
-            return c.execute("DELETE FROM trash WHERE id=?", (tid,)).rowcount
-        return c.execute("DELETE FROM trash WHERE project_id=?", (pid,)).rowcount
+        sql, arg = ("WHERE id=?", tid) if tid is not None else ("WHERE project_id=?", pid)
+        for r in c.execute("SELECT data FROM trash " + sql, (arg,)).fetchall():
+            _purge_attachments(c, [it["id"] for it in json.loads(r["data"])["items"]])
+        return c.execute("DELETE FROM trash " + sql, (arg,)).rowcount
+
+
+def _purge_attachments(c, item_ids):
+    """Bilder endgültig gelöschter Elemente entfernen (nur, wenn das Element nicht mehr existiert)."""
+    for part in _chunks(list(item_ids)):
+        c.execute("DELETE FROM attachments WHERE item_id IN (%s) AND item_id NOT IN (SELECT id FROM items)"
+                  % ",".join("?" * len(part)), part)
 
 
 # --------------------------------------------------------------------------
@@ -1290,6 +1322,171 @@ def delete_view(vid, user):
     with tx() as c:
         c.execute("DELETE FROM views WHERE id=?", (vid,))
     note_change(r["project_id"], "view", vid, uname(user))
+
+
+# --------------------------------------------------------------------------
+# Bilder an Elementen
+# --------------------------------------------------------------------------
+
+MAX_ATTACHMENT = 10 * 1024 * 1024
+ATT_COLS = "id, project_id, item_id, name, mime, size, width, height, sha1, created_by, created_at"
+ATT_REF = re.compile(r"\(anhang:(\d+)\)")
+
+
+def sniff_image(data):
+    """Bildtyp anhand der ersten Bytes (Dateiendung und Content-Type werden nicht geglaubt). Kein SVG (Skripte)."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def image_size(data, mime):
+    """Breite und Höhe aus dem Dateikopf; (0, 0), wenn unbekannt."""
+    try:
+        if mime == "image/png":
+            return struct.unpack(">II", data[16:24])
+        if mime == "image/gif":
+            return struct.unpack("<HH", data[6:10])
+        if mime == "image/webp":
+            kind = data[12:16]
+            if kind == b"VP8 ":
+                w, h = struct.unpack("<HH", data[26:30])
+                return w & 0x3FFF, h & 0x3FFF
+            if kind == b"VP8L":
+                b = data[21:25]
+                return 1 + (((b[1] & 0x3F) << 8) | b[0]), 1 + (((b[3] & 0xF) << 10) | (b[2] << 2) | ((b[1] & 0xC0) >> 6))
+            if kind == b"VP8X":
+                return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+        if mime == "image/jpeg":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                m = data[i + 1]
+                if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                    return w, h
+                if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                    continue
+                i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    except (struct.error, IndexError):
+        pass
+    return 0, 0
+
+
+def _att_dict(r):
+    return {k: r[k] for k in ATT_COLS.split(", ")}
+
+
+def list_attachments(pid=None, item_id=None):
+    if item_id is not None:
+        rows = q("SELECT %s FROM attachments WHERE item_id=? ORDER BY id" % ATT_COLS, (item_id,))
+    else:  # nur Bilder vorhandener Elemente (die übrigen liegen mit ihrem Element im Papierkorb)
+        rows = q("SELECT %s FROM attachments WHERE project_id=? AND item_id IN (SELECT id FROM items WHERE project_id=?) ORDER BY id"
+                 % ATT_COLS, (pid, pid))
+    return [_att_dict(r) for r in rows]
+
+
+def get_attachment(aid):
+    r = q1("SELECT a.*, i.id AS live FROM attachments a LEFT JOIN items i ON i.id=a.item_id WHERE a.id=?", (aid,))
+    if not r:
+        raise NotFound("Bild nicht gefunden")
+    return r
+
+
+def _check_attach_lock(r, cfg):
+    """Im Status mit Textsperre gehören Bilder zum gesperrten Inhalt."""
+    locked = {s["id"]: s["name"] for s in cfg["statuses"] if s.get("text_locked")}
+    if r["type"] != "heading" and (r["title"] or r["description"]) and r["status"] in locked:
+        raise Forbidden("%s: Im Status „%s“ dürfen keine Bilder hinzugefügt oder entfernt werden. Bitte zuerst den Status wechseln."
+                        % (r["key"], locked[r["status"]]))
+
+
+def _clean_name(name, mime):
+    name = re.sub(r"[\x00-\x1f/\\\[\]()]+", "_", os.path.basename(str(name or "").replace("\\", "/"))).strip()[:120]
+    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}[mime]
+    if not name:
+        name = "bild" + ext
+    elif not re.search(r"\.(png|jpe?g|gif|webp)$", name, re.I):
+        name += ext
+    return name
+
+
+def add_attachment(iid, name, data, user, c=None, check_lock=True, history=True, created=None):
+    """Hängt ein Bild an. Mit c=<conn> innerhalb einer bestehenden Transaktion (ohne Sperrprüfung des Status)."""
+    if not data:
+        raise BadRequest("Leere Datei")
+    if len(data) > MAX_ATTACHMENT:
+        raise BadRequest("Bild ist zu groß (höchstens %d MB)" % (MAX_ATTACHMENT // (1024 * 1024)))
+    mime = sniff_image(data)
+    if not mime:
+        raise BadRequest("Nur PNG, JPEG, GIF und WebP werden unterstützt")
+    if c is None:
+        if check_lock:
+            lock_check(iid, user)
+        with tx() as c2:
+            r = get_item_row(iid)
+            _check_attach_lock(r, json.loads(c2.execute("SELECT config FROM projects WHERE id=?", (r["project_id"],)).fetchone()[0]))
+            att = add_attachment(iid, name, data, user, c2, history=history)
+        note_change(att["project_id"], "item", iid, uname(user), r["document_id"])
+        return att
+    r = c.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+    if not r:
+        raise NotFound("Element nicht gefunden")
+    w, h = image_size(data, mime)
+    name = _clean_name(name, mime)
+    by, at = (created or {}).get("created_by") or uname(user), (created or {}).get("created_at") or now_iso()
+    aid = c.execute("""INSERT INTO attachments(project_id, item_id, name, mime, size, width, height, sha1, data, created_by, created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (r["project_id"], iid, name, mime, len(data), int(w), int(h), hashlib.sha1(data).hexdigest(),
+                     sqlite3.Binary(data), by, at)).lastrowid
+    if history:
+        _history(c, r, user, "update", {"attachments": {"new": name}})
+    return _att_dict(c.execute("SELECT %s FROM attachments WHERE id=?" % ATT_COLS, (aid,)).fetchone())
+
+
+def delete_attachment(aid, user):
+    a = get_attachment(aid)
+    if not a["live"]:
+        raise NotFound("Bild nicht gefunden")
+    lock_check(a["item_id"], user)
+    with tx() as c:
+        r = c.execute("SELECT * FROM items WHERE id=?", (a["item_id"],)).fetchone()
+        _check_attach_lock(r, json.loads(c.execute("SELECT config FROM projects WHERE id=?", (r["project_id"],)).fetchone()[0]))
+        c.execute("DELETE FROM attachments WHERE id=?", (aid,))
+        _history(c, r, user, "update", {"attachments": {"old": a["name"]}})
+    note_change(r["project_id"], "item", r["id"], uname(user), r["document_id"])
+
+
+def rewrite_refs(text, idmap):
+    """Verweise ![…](anhang:ALT) auf neue Bild-IDs umstellen."""
+    return ATT_REF.sub(lambda m: "(anhang:%s)" % idmap.get(int(m.group(1)), m.group(1)), text or "")
+
+
+def copy_attachments(src_id, dst_id, user):
+    """Beim Duplizieren: Bilder mitkopieren und Verweise im Text auf die Kopien umstellen."""
+    lock_check(dst_id, user)
+    with tx() as c:
+        dst = c.execute("SELECT * FROM items WHERE id=?", (dst_id,)).fetchone()
+        src = c.execute("SELECT project_id FROM items WHERE id=?", (src_id,)).fetchone()
+        if not dst or not src or src["project_id"] != dst["project_id"]:
+            raise NotFound("Element nicht gefunden")
+        idmap = {}
+        for a in c.execute("SELECT * FROM attachments WHERE item_id=? ORDER BY id", (src_id,)).fetchall():
+            idmap[a["id"]] = add_attachment(dst_id, a["name"], bytes(a["data"]), user, c, history=False)["id"]
+        desc = rewrite_refs(dst["description"], idmap)
+        if desc != dst["description"]:
+            c.execute("UPDATE items SET description=? WHERE id=?", (desc, dst_id))
+    note_change(dst["project_id"], "item", dst_id, uname(user), dst["document_id"])
+    return {"copied": len(idmap)}
 
 
 # --------------------------------------------------------------------------

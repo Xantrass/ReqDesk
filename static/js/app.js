@@ -48,10 +48,17 @@
   function index() {
     S.byId = new Map(S.items.map((i) => [i.id, i]));
   }
+  /** Bilder eines Elements (in der Reihenfolge des Hochladens). */
+  RD.attsOf = (id) => (S.attachments || []).filter((a) => a.item_id === id);
+  /** Bilder, die nicht im Text eingebettet sind. */
+  RD.looseAtts = (it) => {
+    const used = new Set([...String(it.description || "").matchAll(/\(anhang:(\d+)\)/g)].map((m) => +m[1]));
+    return RD.attsOf(it.id).filter((a) => !used.has(a.id));
+  };
   RD.loadProject = async function (pid) {
     const [p, data, docs, views] = await Promise.all([RD.get("/api/projects/" + pid), RD.get(`/api/projects/${pid}/items`), RD.get(`/api/projects/${pid}/documents`), RD.get(`/api/projects/${pid}/views`)]);
     S.views = views;
-    S.project = p; S.items = data.items; S.links = data.links; S.seq = data.seq; S.docs = docs;
+    S.project = p; S.items = data.items; S.links = data.links; S.seq = data.seq; S.docs = docs; S.attachments = data.attachments || [];
     index();
     localStorage.setItem("rd_last_project", pid);
   };
@@ -62,7 +69,7 @@
     if (!S.project || S.project.id !== pid) return;
     if (S.edits !== edits) return RD.reloadData(); // inzwischen selbst gespeichert: Antwort ist womöglich älter
     S.views = views;
-    S.project = p; S.items = data.items; S.links = data.links; S.seq = Math.max(S.seq, data.seq); S.docs = docs;
+    S.project = p; S.items = data.items; S.links = data.links; S.seq = Math.max(S.seq, data.seq); S.docs = docs; S.attachments = data.attachments || [];
     index();
   };
   /** Nach eigenen Änderungen: Daten neu laden und aktuelle Ansicht aktualisieren. */
@@ -105,6 +112,15 @@
     S.edits++;
     S.items = S.items.filter((i) => i !== it); S.byId.delete(id);
     const d = S.docs.find((x) => x.id === it.document_id); if (d) d.item_count--;
+  };
+  /** Bilder eines Elements neu holen und das Element neu zeichnen (ohne das ganze Projekt zu laden). */
+  RD.reloadAtts = async function (id) {
+    try {
+      const list = await RD.get(`/api/items/${id}/attachments`);
+      S.edits++;
+      S.attachments = (S.attachments || []).filter((a) => a.item_id !== id).concat(list);
+      await redraw({ only: id, skipPanel: true });
+    } catch (e) { RD.fail(e); }
   };
   RD.isEditing = () => !!document.querySelector(".inline-edit") || (RD.panel && RD.panel.dirty);
 

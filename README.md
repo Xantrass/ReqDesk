@@ -18,6 +18,7 @@ ReqDesk ist eine kleine, selbst gehostete Web-App zum Erfassen, Strukturieren, V
 | **Work Items** | Typen, Status, Prioritäten, Zuständige, Tags, eigene Felder, Markdown-Beschreibung (Listen, Tabellen, Code, `[[ID]]`-Verweise), Kommentare, vollständige Änderungshistorie, frühere Stände ansehen und wiederherstellen |
 | **Anforderungsart (IREB)** | Funktional, Qualität, Randbedingung: im Dokument direkt wählbar, in der Tabelle filterbar und per Sammelaktion setzbar, mit eigener Statistik |
 | **Weitere IREB-Bausteine** | Verbindlichkeit (Muss/Soll/Kann), Abnahmekriterium, Elementtypen Ziel, Stakeholder und Glossarbegriff |
+| **Bilder** | PNG, JPEG, GIF und WebP an Elemente hängen: per Strg+V in die Beschreibung, durch Hineinziehen (ins Textfeld, auf ein Element im Dokument oder in den Reiter „Bilder“) oder über die Dateiauswahl. Im Text eingebettet (`![Text](anhang:ID)`) oder als Vorschau unter dem Element, Klick öffnet die Großansicht. Große Fotos werden vor dem Hochladen verkleinert, höchstens 10 MB je Bild |
 | **Flowcharts** | Mermaid-Flowcharts (```` ```mermaid ````) in jeder Beschreibung, als Grafik im Dokument sowie im HTML-/PDF-Export; ohne externe Bibliothek (kein `subgraph`, keine anderen Diagrammarten) |
 | **Textsperre je Status** | Projekteinstellungen → Status → „Text änderbar“: ohne Haken sind Titel und Beschreibung in diesem Status gesperrt (auch beim CSV-Import) |
 | **Verlinkung** | Rollen mit Vorwärts-/Rückwärtsnamen (verifiziert / wird verifiziert durch …), projektübergreifend möglich |
@@ -27,7 +28,7 @@ ReqDesk ist eine kleine, selbst gehostete Web-App zum Erfassen, Strukturieren, V
 | **Baselines** | Eingefrorene Dokumentstände ansehen und mit dem aktuellen Stand vergleichen |
 | **Import** | CSV (Excel, Trennzeichen und Kodierung werden erkannt, Aktualisieren über ID), ReqIF / ReqIFz (DOORS, Polarion, Jama, codebeamer …), ReqDesk-JSON |
 | **ReqIF-Abgleich** | ReqIF-Datei mit einem bestehenden Dokument abgleichen: geänderte, neue und fehlende Elemente sowie die Reihenfolge vorher prüfen, einzeln auswählen und in einem Schritt übernehmen (vorher automatisch eine Baseline) |
-| **Export** | Projekt: JSON (verlustfrei), ReqIF, CSV · Dokument: HTML (auch für Word), Druck/PDF, Markdown, CSV, ReqIF |
+| **Export** | Projekt: JSON (verlustfrei, mit Bildern), ReqIF, CSV · Dokument: HTML (auch für Word), Druck/PDF, Markdown, CSV, ReqIF · Bilder sind in HTML und Markdown eingebettet; mit Bildern wird ReqIF zum ReqIFz-Archiv |
 | **Mehrbenutzer (eingeschränkt)** | Benutzerkonten, Live-Aktualisierung (Polling alle 4 s), Bearbeitungssperren pro Element (🔒 „wird gerade von X bearbeitet“), Konflikterkennung über Versionsnummern |
 | **Sonstiges** | Heller/dunkler Modus, globale Suche (`/`), Datenbanksicherung per Klick und täglich automatisch |
 
@@ -142,4 +143,4 @@ python tests/perf_test.py 5000
 
 ## Mögliche Erweiterungen
 
-Anhänge/Bilder an Elementen, feinere Rollen und Rechte, Volltextsuche mit SQLite FTS5, Word-Export (.docx), Echtzeit-Updates per Server-Sent Events.
+Anhänge anderer Dateitypen, feinere Rollen und Rechte, Volltextsuche mit SQLite FTS5, Word-Export (.docx), Echtzeit-Updates per Server-Sent Events.

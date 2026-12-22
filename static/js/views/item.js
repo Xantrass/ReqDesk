@@ -3,7 +3,7 @@
 (function (RD) {
   const esc = RD.esc, S = RD.S;
   const FIELD_LABELS = { type: "Typ", title: "Titel", description: "Beschreibung", status: "Status", priority: "Priorität",
-    assignee: "Zuständig", tags: "Tags", fields: "Felder", level: "Ebene", document_id: "Dokument", link: "Link", snapshot: "Inhalt" };
+    assignee: "Zuständig", tags: "Tags", fields: "Felder", level: "Ebene", document_id: "Dokument", link: "Link", snapshot: "Inhalt", attachments: "Bild" };
 
   const VERSION_FIELDS = ["title", "description", "priority", "tags", "fields"];
 
@@ -119,6 +119,7 @@
           <div class="tabs">
             <div class="tab ${this.tab === "links" ? "active" : ""}" data-tab="links">Links (${d.links_out.length + d.links_in.length})</div>
             <div class="tab ${this.tab === "comments" ? "active" : ""}" data-tab="comments">Kommentare (${d.comments.length})</div>
+            <div class="tab ${this.tab === "images" ? "active" : ""}" data-tab="images">Bilder (${d.attachments.length})</div>
             <div class="tab ${this.tab === "history" ? "active" : ""}" data-tab="history">Historie (${d.history.length})</div>
           </div>
           <div id="ptab">${this.tabHtml()}</div>
@@ -155,6 +156,21 @@
           ${d.links_in.length ? groups(d.links_in, true) : ""}
           ${!d.links_out.length && !d.links_in.length ? '<div class="muted small">Keine Links.</div>' : ""}`;
       }
+      if (this.tab === "images") {
+        const used = new Set([...String(this.val("description", d.description)).matchAll(/\(anhang:(\d+)\)/g)].map((m) => +m[1]));
+        const ro = !!this.foreignLock() || this.contentLocked();
+        return `<div class="att-drop ${ro ? "ro" : ""}" data-drop>
+            ${d.attachments.length ? `<div class="gallery">${d.attachments.map((a) => `<figure class="att" data-aid="${a.id}">
+              <img class="att-img" src="/api/attachments/${a.id}" alt="${esc(a.name)}" data-att="${a.id}" loading="lazy">
+              <figcaption><span class="nm" title="${esc(a.name)}">${esc(a.name)}</span>
+                <span class="small muted">${a.width ? `${a.width}×${a.height} · ` : ""}${RD.fmtSize(a.size)}${used.has(a.id) ? " · im Text" : ""}</span>
+                <span class="row">${ro ? "" : `<button class="btn sm ghost" data-ins="${a.id}" title="Verweis an der Cursorstelle in die Beschreibung einfügen">In Text</button>`}
+                  <a class="btn sm ghost" href="/api/attachments/${a.id}?download=1" title="Herunterladen">⭳</a>
+                  ${ro ? "" : `<button class="icon-btn right" data-delatt="${a.id}" title="Bild entfernen">✕</button>`}</span></figcaption></figure>`).join("")}</div>` : ""}
+            ${ro ? (d.attachments.length ? "" : '<div class="muted small">Keine Bilder.</div>')
+              : `<div class="small muted att-hint"><button class="btn sm" data-a2="addimg">＋ Bild hinzufügen</button> oder Bilder hierher ziehen · in der Beschreibung mit Strg+V einfügen</div>`}
+          </div>`;
+      }
       if (this.tab === "comments") {
         return d.comments.map((c) => `<div class="comment"><div class="row small"><b>${esc(c.user)}</b><span class="muted">${RD.fmtDate(c.ts)}</span>
             ${c.user === (S.user.display_name || S.user.username) || S.user.is_admin ? `<button class="icon-btn right" data-delc="${c.id}" title="Löschen">✕</button>` : ""}</div>
@@ -172,11 +188,12 @@
         if (typeof v === "object") return JSON.stringify(v);
         const s = String(v); return s.length > 140 ? s.slice(0, 140) + "…" : s;
       };
+      const showAtt = (f, c) => (c.old !== undefined ? `<del>${esc(c.old)}</del> entfernt` : `<ins>${esc(c.new)}</ins> hinzugefügt`);
       const actName = { create: "angelegt", update: "geändert", delete: "gelöscht", link: "Link hinzugefügt", unlink: "Link entfernt", restore: "aus dem Papierkorb geholt" };
       const states = this.versionEntries();
       return d.history.map((h) => `<div class="hist"><div><b>${esc(h.user)}</b> ${actName[h.action] || h.action} <span class="muted small">${RD.fmtDate(h.ts)}</span>${states.has(h.id) ? `<button class="lnk" data-ver="${h.id}">Stand ansehen</button>` : ""}</div>
         ${Object.entries(h.changes).filter(([f]) => f !== "snapshot").map(([f, c]) => `<div class="chg">${esc(FIELD_LABELS[f] || f)}:
-          ${c.old !== undefined ? `<del>${esc(show(f, c.old))}</del> ` : ""}${c.new !== undefined ? `→ <ins>${esc(show(f, c.new))}</ins>` : ""}</div>`).join("")}
+          ${f === "attachments" ? showAtt(f, c) : `${c.old !== undefined ? `<del>${esc(show(f, c.old))}</del> ` : ""}${c.new !== undefined ? `→ <ins>${esc(show(f, c.new))}</ins>` : ""}`}</div>`).join("")}
       </div>`).join("") || '<div class="muted small">Keine Einträge.</div>';
     },
 
@@ -282,6 +299,25 @@
       }
     },
 
+    /** Gespeicherter Status sperrt den Inhalt (Text und Bilder). */
+    contentLocked() {
+      const d = this.data;
+      return d.type !== "heading" && !!(d.title || d.description) && RD.textLocked(d.status);
+    },
+
+    async addImages(files) {
+      if (this.foreignLock()) return RD.toast("Das Element wird gerade von jemand anderem bearbeitet", "err");
+      const atts = await RD.uploadImages(this.itemId, files);
+      if (atts.length) { RD.toast(atts.length === 1 ? "Bild hinzugefügt" : `${atts.length} Bilder hinzugefügt`, "ok"); await this.afterImages(); }
+      return atts;
+    },
+
+    async afterImages(showTab = true) {
+      if (showTab && this.tab !== "history") this.tab = "images";
+      await this.refreshAfterLink(true);
+      RD.reloadAtts(this.itemId);
+    },
+
     // Titel/Beschreibung sperren, wenn alter und gewählter Status keine Textänderung erlauben
     applyTextLock() {
       const d = this.data; const st = this.el.querySelector("[data-f=status]");
@@ -298,6 +334,8 @@
         i.addEventListener("input", () => this.markDirty());
         i.addEventListener("change", () => this.markDirty());
       });
+      const desc = el.querySelector("textarea[data-f=description]");
+      if (desc && !this.foreignLock()) RD.bindImageInput(desc, this.itemId, () => this.afterImages(false));
       el.onkeydown = (e) => {
         if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "Enter") && this.dirty) { e.preventDefault(); this.save(); }
         if (e.key === "Escape" && !this.dirty && !e.target.closest(".ac")) this.close();
@@ -348,19 +386,47 @@
       el.querySelectorAll("[data-unlink]").forEach((b) => { b.onclick = async () => { try { await RD.del("/api/links/" + b.dataset.unlink); await this.refreshAfterLink(); } catch (e) { RD.fail(e); } }; });
       el.querySelectorAll("[data-clear]").forEach((b) => { b.onclick = async () => { try { await RD.post(`/api/links/${b.dataset.clear}/clear-suspect`); await this.refreshAfterLink(); } catch (e) { RD.fail(e); } }; });
       el.querySelectorAll("[data-delc]").forEach((b) => { b.onclick = async () => { try { await RD.del("/api/comments/" + b.dataset.delc); await this.refreshAfterLink(); } catch (e) { RD.fail(e); } }; });
+      const drop = el.querySelector("[data-drop]");
+      if (drop && !drop.classList.contains("ro")) {
+        drop.ondragover = (e) => { if ([...e.dataTransfer.types].includes("Files")) { e.preventDefault(); drop.classList.add("over"); } };
+        drop.ondragleave = (e) => { if (!drop.contains(e.relatedTarget)) drop.classList.remove("over"); };
+        drop.ondrop = (e) => { drop.classList.remove("over"); const f = RD.imageFiles(e.dataTransfer); if (f.length) { e.preventDefault(); this.addImages(f); } };
+      }
+      const add = el.querySelector("[data-a2=addimg]");
+      if (add) add.onclick = async () => { const f = await RD.pickFile("image/png,image/jpeg,image/gif,image/webp", true); if (f && f.length) this.addImages(f); };
+      el.querySelectorAll("[data-ins]").forEach((b) => {
+        b.onclick = () => {
+          const a = this.data.attachments.find((x) => x.id === +b.dataset.ins);
+          let ta = el.querySelector("textarea[data-f=description]");
+          if (!ta && this.preview) { el.querySelector("[data-a=preview]").click(); ta = el.querySelector("textarea[data-f=description]"); }
+          if (!ta || ta.readOnly) return RD.toast("Der Text ist gesperrt", "err");
+          RD.insertText(ta, RD.imageMd(a) + "\n");
+          this.markDirty();
+        };
+      });
+      el.querySelectorAll("[data-delatt]").forEach((b) => {
+        b.onclick = async () => {
+          const a = this.data.attachments.find((x) => x.id === +b.dataset.delatt);
+          const inText = String(this.val("description", this.data.description)).includes(`(anhang:${a.id})`);
+          if (!(await RD.confirm(`Bild „${a.name}“ entfernen?${inText ? " Es wird in der Beschreibung verwendet und dort dann als fehlend angezeigt." : ""}`, "Entfernen", true))) return;
+          try { await RD.del("/api/attachments/" + a.id); await this.afterImages(); } catch (e) { RD.fail(e); }
+        };
+      });
       const nc = el.querySelector("#newComment");
       if (nc) nc.onkeydown = (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); e.stopPropagation(); this.comment(); } };
     },
 
-    async refreshAfterLink() {
+    async refreshAfterLink(noProject) {
       const keep = this.dirty ? this.collect() : null;
+      const ta = this.el.querySelector("textarea[data-f=description]");
+      if (keep && ta) { this._pending = Object.assign(this._pending || {}, { description: ta.value }); }
       const wasDirty = this.dirty;
       const d = await RD.get("/api/items/" + this.itemId);
       this.data = Object.assign(d, wasDirty ? {} : {});
       if (wasDirty) { this.data.version = d.version; }
       this.render();
       if (keep) this.restore(keep);
-      RD.refresh({ skipPanel: true });
+      if (!noProject) RD.refresh({ skipPanel: true });
     },
 
     async comment() {
@@ -376,6 +442,7 @@
         { icon: "⎘", label: "Duplizieren", action: async () => {
           try {
             const n = await RD.post(`/api/projects/${d.project_id}/items`, { document_id: d.document_id, after: d.document_id ? d.id : undefined, type: d.type, title: d.title + " (Kopie)", description: d.description, status: d.status, priority: d.priority, assignee: d.assignee, tags: d.tags, fields: d.fields, level: d.level });
+            if (d.attachments.length) await RD.post(`/api/items/${n.id}/attachments/copy`, { from: d.id });
             await RD.refresh({ skipPanel: true }); RD.setQuery("item", n.id); this.open(n.id);
           } catch (e) { RD.fail(e); }
         } },

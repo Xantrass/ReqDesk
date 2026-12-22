@@ -1,5 +1,7 @@
 """ReqDesk - Import & Export (CSV, JSON, ReqIF, HTML, Markdown)."""
+import base64
 import csv
+import hashlib
 import html
 import io
 import json
@@ -10,6 +12,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xesc
 from xml.sax.saxutils import quoteattr
+from urllib.parse import unquote
 
 import diagram
 import store
@@ -26,8 +29,42 @@ def md_inline(s):
     s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
     s = re.sub(r"(?<![\*\w])\*(?!\s)(.+?)(?<!\s)\*(?![\*\w])", r"<em>\1</em>", s)
     s = re.sub(r"~~(.+?)~~", r"<del>\1</del>", s)
+    s = IMG_MD.sub(r'<img alt="\1" src="\2"/>', s)
     s = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', s)
     return s
+
+
+IMG_MD = re.compile(r"!\[([^\]]*)\]\((anhang:\d+|bild:[0-9a-f]{40}|https?://[^)\s]+|data:image/[a-z+]+;base64,[A-Za-z0-9+/=]+)\)")
+IMG_SRC = re.compile(r'src="anhang:(\d+)"')
+EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+
+
+def _data_uri(aid, cache):
+    if aid not in cache:
+        try:
+            a = store.get_attachment(aid)
+            cache[aid] = "data:%s;base64,%s" % (a["mime"], base64.b64encode(bytes(a["data"])).decode("ascii"))
+        except store.NotFound:
+            cache[aid] = None
+    return cache[aid]
+
+
+def _embed_images(h, cache):
+    """Eigene Bilder für eigenständige Exporte (HTML, Druck) als data-URL einbetten."""
+    return IMG_SRC.sub(lambda m: 'src="%s"' % (_data_uri(int(m.group(1)), cache) or "anhang:" + m.group(1)), h)
+
+
+def _unreferenced(item, atts):
+    """Bilder eines Elements, die nicht im Text stehen (werden als Anhang-Liste ausgegeben)."""
+    used = {int(x) for x in store.ATT_REF.findall(item.get("description") or "")}
+    return [a for a in atts.get(item["id"], []) if a["id"] not in used]
+
+
+def _atts_by_item(pid):
+    out = {}
+    for a in store.list_attachments(pid):
+        out.setdefault(a["item_id"], []).append(a)
+    return out
 
 
 def _table_cells(line):
@@ -417,6 +454,10 @@ def export_project_json(pid):
         "links": links,
         "comments": comments,
         "views": [{"name": v["name"], "data": v["data"]} for v in store.list_views(pid)],
+        "attachments": [{"id": r["id"], "item": r["key"], "name": r["name"], "created_by": r["created_by"],
+                         "created_at": r["created_at"], "data": base64.b64encode(bytes(r["data"])).decode("ascii")}
+                        for r in store.q("""SELECT a.*, i.key FROM attachments a JOIN items i ON i.id=a.item_id
+                                            WHERE i.project_id=? ORDER BY a.id""", (pid,))],
     }
     return json.dumps(out, ensure_ascii=False, indent=1)
 
@@ -482,6 +523,27 @@ def _import_json_data(c, pid, d, user, keep_num):
         if iid and cm.get("text"):
             c.execute("INSERT INTO comments(item_id, user, ts, text) VALUES(?,?,?,?)",
                       (iid, cm.get("user") or "", cm.get("ts") or store.now_iso(), cm["text"]))
+    idmap = {}
+    for a in d.get("attachments", []):
+        iid = keymap.get(a.get("item")) if isinstance(a, dict) else None
+        if not iid:
+            continue
+        try:
+            raw = base64.b64decode(a.get("data") or "", validate=True)
+        except (ValueError, TypeError):
+            continue
+        try:
+            new = store.add_attachment(iid, a.get("name"), raw, user, c, history=False, created=a)
+        except BadRequest:
+            continue
+        if a.get("id") is not None:
+            idmap[int(a["id"])] = new["id"]
+    if idmap:  # Verweise im Text auf die neuen Bild-IDs umstellen
+        for iid in keymap.values():
+            r = c.execute("SELECT description FROM items WHERE id=?", (iid,)).fetchone()
+            desc = store.rewrite_refs(r[0], idmap)
+            if desc != r[0]:
+                c.execute("UPDATE items SET description=? WHERE id=?", (desc, iid))
     for v in d.get("views", []):
         if not isinstance(v, dict) or not isinstance(v.get("data"), dict):
             continue
@@ -491,7 +553,7 @@ def _import_json_data(c, pid, d, user, keep_num):
         if name and not c.execute("SELECT 1 FROM views WHERE project_id=? AND name=?", (pid, name)).fetchone():
             c.execute("INSERT INTO views(project_id, name, data, created_by, created_at) VALUES(?,?,?,?,?)",
                       (pid, name, json.dumps(v["data"], ensure_ascii=False), store.uname(user), store.now_iso()))
-    return {"created": count, "links": nlinks, "documents": len(docmap)}
+    return {"created": count, "links": nlinks, "documents": len(docmap), "attachments": len(idmap)}
 
 
 def import_project_json(data, user, key=None, name=None):
@@ -532,10 +594,42 @@ def _rid(prefix, v):
     return prefix + "-" + re.sub(r"[^A-Za-z0-9_\-]", "_", str(v))
 
 
-def _xhtml(text):
-    h = md_to_html(text) or "<p></p>"
-    h = re.sub(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)", r"<\1xhtml:\2", h)
+def _xhtml(text, files=None, listed=()):
+    """Markdown als XHTML für ReqIF. Eigene Bilder werden zu <object> mit Pfad im Archiv (files: Pfad -> Bytes)."""
+    h = md_to_html(text) if (text or "").strip() else ""
+    if files is not None:
+        h = re.sub(r'<img alt="([^"]*)" src="anhang:(\d+)"/>', lambda m: _object(int(m.group(2)), m.group(1), files), h)
+        if listed:
+            h += '<div class="%s">%s</div>' % (ATT_LIST_CLASS, "".join(_object(a["id"], a["name"], files) for a in listed))
+    h = re.sub(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)", r"<\1xhtml:\2", h or "<p></p>")
     return '<xhtml:div>%s</xhtml:div>' % h
+
+
+ATT_LIST_CLASS = "reqdesk-anhaenge"
+
+
+def _object(aid, alt, files):
+    try:
+        a = store.get_attachment(aid)
+    except store.NotFound:
+        return html.escape(alt or "")
+    path = "bilder/%d_%s" % (aid, re.sub(r"[^\w.\-]+", "_", a["name"]))
+    files[path] = bytes(a["data"])
+    return '<object data=%s type="%s">%s</object>' % (quoteattr(path), a["mime"], html.escape(alt or a["name"], quote=False))
+
+
+def export_reqif_package(pid, doc_id=None):
+    """ReqIF-Datei; mit Bildern als ReqIFz-Archiv (ZIP mit .reqif und Bilddateien). Gibt (Bytes, Endung, MIME) zurück."""
+    files = {}
+    xml = export_reqif(pid, doc_id, files)
+    if not files:
+        return xml.encode("utf-8"), "reqif", "application/xml"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("export.reqif", xml)
+        for path, data in files.items():
+            z.writestr(path, data, compress_type=zipfile.ZIP_STORED)  # Bilder sind schon komprimiert
+    return buf.getvalue(), "reqifz", "application/zip"
 
 
 def _build_tree(items):
@@ -555,7 +649,7 @@ def _build_tree(items):
     return root["children"]
 
 
-def export_reqif(pid, doc_id=None):
+def export_reqif(pid, doc_id=None, files=None):
     p = store.get_project(pid)
     cfg = p["config"]
     ts = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
@@ -577,6 +671,7 @@ def export_reqif(pid, doc_id=None):
     ids = {i["id"] for i in exported}
     links = [l for l in store.project_links(pid) if l["source_id"] in ids and l["target_id"] in ids]
     fields = cfg.get("fields", [])
+    atts = _atts_by_item(pid) if files is not None else {}
     attrs = [("AD-ForeignID", "ReqIF.ForeignID", "S"), ("AD-Name", "ReqIF.Name", "S"),
              ("AD-Chapter", "ReqIF.ChapterName", "S"), ("AD-Text", "ReqIF.Text", "X"),
              ("AD-Type", "Type", "S"), ("AD-Status", "Status", "S"), ("AD-Priority", "Priority", "S"),
@@ -620,10 +715,11 @@ def export_reqif(pid, doc_id=None):
                  % (quoteattr(_rid("SO", it["key"])), quoteattr(it["updated_at"].replace("Z", "+00:00"))))
         o.append(sval("AD-ForeignID", it["key"]))
         o.append(sval("AD-Chapter" if it["type"] == "heading" else "AD-Name", it["title"]))
-        if it["description"]:
+        listed = _unreferenced(it, atts)
+        if it["description"] or listed:
             o.append('<ATTRIBUTE-VALUE-XHTML><DEFINITION><ATTRIBUTE-DEFINITION-XHTML-REF>AD-Text'
                      '</ATTRIBUTE-DEFINITION-XHTML-REF></DEFINITION><THE-VALUE>%s</THE-VALUE></ATTRIBUTE-VALUE-XHTML>'
-                     % _xhtml(it["description"]))
+                     % _xhtml(it["description"], files, listed))
         o.append(sval("AD-Type", it["type"]))
         for aid, k in (("AD-Status", "status"), ("AD-Priority", "priority"), ("AD-Assignee", "assignee")):
             if it[k]:
@@ -698,7 +794,11 @@ def _xhtml_to_md(el):
             pre, post = "| ", "\n"
         elif tag in ("td", "th"):
             post = " | "
-        elif tag == "object":
+        elif tag in ("object", "img"):
+            img = _image_ref(e)
+            if img:
+                parts.append("![%s](%s)" % img)
+                return
             parts.append("[Objekt]")
         elif tag == "pre":  # Codeblock samt Sprache (z. B. mermaid) erhalten
             code = next((c for c in e if _local(c.tag).lower() == "code"), None)
@@ -724,6 +824,19 @@ def _xhtml_to_md(el):
     return txt.strip()
 
 
+def _image_ref(e):
+    """(Alternativtext, Pfad) eines Bildes; bei verschachtelten <object> (z. B. OLE mit PNG-Vorschau) das Bild."""
+    for x in e.iter():
+        t = _local(x.tag).lower() if isinstance(x.tag, str) else ""
+        src = x.get("src") if t == "img" else x.get("data") if t == "object" else None
+        if src and ((x.get("type") or "").lower().startswith("image/") or t == "img"
+                    or re.search(r"\.(png|jpe?g|gif|webp)$", src, re.I)):
+            alt = x.get("alt") if t == "img" else "".join(x.itertext())
+            alt = re.sub(r"[\[\]\s]+", " ", alt or "").strip()
+            return alt, src.strip().replace(" ", "%20")
+    return None
+
+
 TITLE_NAMES = {"reqif.name", "name", "title", "titel", "object heading", "heading", "überschrift", "summary", "kurztext"}
 CHAPTER_NAMES = {"reqif.chaptername", "chaptername", "chapter name"}
 TEXT_NAMES = {"reqif.text", "text", "description", "beschreibung", "object text", "anforderungstext", "content"}
@@ -732,6 +845,7 @@ ID_NAMES = {"reqif.foreignid", "foreignid", "foreign id", "id", "identifier", "k
 
 def parse_reqif(data):
     """Liest eine ReqIF/ReqIFz-Datei: Objekte, Spezifikationen (Hierarchie) und Relationen."""
+    files = {}
     if isinstance(data, (bytes, bytearray)) and data[:2] == b"PK":
         try:
             z = zipfile.ZipFile(io.BytesIO(data))
@@ -739,6 +853,19 @@ def parse_reqif(data):
             if not names:
                 raise BadRequest("Kein .reqif im Archiv gefunden")
             data = z.read(names[0])
+            base = names[0].rsplit("/", 1)[0] + "/" if "/" in names[0] else ""
+            total = 0
+            for info in z.infolist():
+                n = info.filename
+                if info.is_dir() or not re.search(r"\.(png|jpe?g|gif|webp)$", n, re.I) or info.file_size > store.MAX_ATTACHMENT:
+                    continue
+                total += info.file_size
+                if total > 256 * 1024 * 1024:
+                    raise BadRequest("Zu viele Bilddaten im Archiv")
+                raw = z.read(n)
+                files[n] = raw
+                if base and n.startswith(base):
+                    files[n[len(base):]] = raw  # Pfade im ReqIF sind relativ zur .reqif-Datei
         except zipfile.BadZipFile:
             raise BadRequest("Ungültiges ReqIFz-Archiv")
     raw = data if isinstance(data, (bytes, bytearray)) else data.encode("utf-8")
@@ -782,7 +909,7 @@ def parse_reqif(data):
     objects = {}
     for so in find_all(root, "SPEC-OBJECT"):
         oid = so.get("IDENTIFIER")
-        vals = {}
+        vals, images = {}, []
         values = child(so, "VALUES")
         for av in (values if values is not None else []):
             kind = _local(av.tag)
@@ -793,6 +920,11 @@ def parse_reqif(data):
             name = attr_defs.get(aref, (aref or "?", ""))[0]
             if kind == "ATTRIBUTE-VALUE-XHTML":
                 tv = child(av, "THE-VALUE")
+                if tv is not None:
+                    for parent in list(tv.iter()):  # Anhang-Liste von ReqDesk: Bilder ohne Platz im Text
+                        for box in [x for x in parent if (x.get("class") or "") == ATT_LIST_CLASS]:
+                            images += [ref for ref in (_image_ref(ob) for ob in box) if ref]
+                            parent.remove(box)
                 vals[name] = _xhtml_to_md(tv) if tv is not None else ""
             elif kind == "ATTRIBUTE-VALUE-ENUMERATION":
                 v = child(av, "VALUES")
@@ -800,7 +932,7 @@ def parse_reqif(data):
             else:
                 vals[name] = av.get("THE-VALUE", "")
         objects[oid] = {"vals": vals, "type_name": type_names.get(ref_text(so, "TYPE"), ""),
-                        "long_name": so.get("LONG-NAME") or ""}
+                        "long_name": so.get("LONG-NAME") or "", "images": images}
 
     specs = []
     for n, spec in enumerate(find_all(root, "SPECIFICATION")):
@@ -822,7 +954,7 @@ def parse_reqif(data):
                       "entries": entries})
     relations = [(ref_text(sr, "SOURCE"), ref_text(sr, "TARGET"), rel_type_names.get(ref_text(sr, "TYPE"), ""))
                  for sr in find_all(root, "SPEC-RELATION")]
-    return {"objects": objects, "specs": specs, "relations": relations,
+    return {"objects": objects, "specs": specs, "relations": relations, "files": files,
             "attr_names": {v[0].lower().strip() for v in attr_defs.values()}}
 
 
@@ -903,7 +1035,58 @@ def map_reqif_object(o, oid, cfg, depth, has_children, attr_names=()):
     if desc or "description" in data:
         data["description"] = desc
     data["fields"] = fields
+    data["images"] = [p for _, p in o.get("images", [])]
     return data
+
+
+def _file_of(files, path):
+    path = unquote(path or "").replace("\\", "/")
+    for p in (path, path.lstrip("./"), path.lstrip("/")):
+        if p in files:
+            return files[p]
+    base = path.rsplit("/", 1)[-1]
+    return next((v for k, v in files.items() if k.rsplit("/", 1)[-1] == base), None) if base else None
+
+
+def _store_images(c, iid, desc, listed, files, user, prune):
+    """Bilder aus der Datei am Element ablegen (gleiche Bilder werden wiederverwendet) und den Text auf
+    anhang:-Verweise umstellen. prune: Bilder des Elements entfernen, die weder im Text noch in der Liste stehen."""
+    have = {r["sha1"]: r["id"] for r in c.execute("SELECT id, sha1 FROM attachments WHERE item_id=? ORDER BY id", (iid,))}
+    keep = set()
+
+    def put(path):
+        raw = _file_of(files, path)
+        if raw is None:
+            return None
+        sha = hashlib.sha1(raw).hexdigest()
+        if sha not in have:
+            name = re.sub(r"^\d+_", "", unquote(path).replace("\\", "/").rsplit("/", 1)[-1])
+            try:
+                have[sha] = store.add_attachment(iid, name, raw, user, c)["id"]
+            except BadRequest:
+                return None
+        keep.add(have[sha])
+        return have[sha]
+
+    def repl(m):
+        if m.group(2).startswith(("anhang:", "http:", "https:", "data:")):
+            return m.group(0)
+        aid = put(m.group(2))
+        return "![%s](anhang:%d)" % (m.group(1), aid) if aid else m.group(0)
+    desc = IMG_FILE.sub(repl, desc or "")
+    for path in listed:
+        put(path)
+    keep |= {int(x) for x in store.ATT_REF.findall(desc)}
+    if prune:
+        for r in c.execute("SELECT id, name FROM attachments WHERE item_id=?", (iid,)).fetchall():
+            if r["id"] not in keep:
+                c.execute("DELETE FROM attachments WHERE id=?", (r["id"],))
+                row = c.execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
+                store._history(c, row, user, "update", {"attachments": {"old": r["name"]}})
+    return desc
+
+
+IMG_FILE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
 
 
 def _reqif_role(cfg, rname):
@@ -932,7 +1115,11 @@ def import_reqif(pid, data, user):
             return
         d = map_reqif_object(o, oid, cfg, depth, has_children)
         d["document_id"] = doc_id
-        created[oid] = store.create_item(pid, d, user, c, notify=False)["id"]
+        iid = created[oid] = store.create_item(pid, d, user, c, notify=False)["id"]
+        if parsed["files"] and (d["images"] or IMG_FILE.search(d.get("description") or "")):
+            desc = _store_images(c, iid, d.get("description"), d["images"], parsed["files"], user, False)
+            if desc != (d.get("description") or ""):
+                c.execute("UPDATE items SET description=? WHERE id=?", (desc, iid))
         result["created"] += 1
 
     with store.tx() as c:
@@ -998,16 +1185,33 @@ def _reqif_diff(pid, did, parsed, spec_id):
     if spec is None:
         raise BadRequest("Die Datei enthält keine Spezifikation")
     items = store.list_items(pid, did)
-    by_key = {i["key"].upper(): i for i in items}
-    by_rid = {str(i["fields"].get("reqif_id")): i for i in items if i["fields"].get("reqif_id")}
-    by_oid = {str(i["fields"].get("reqif_oid")): i for i in items if i["fields"].get("reqif_oid")}
-    elsewhere = {i["key"].upper(): i for i in store.list_items(pid) if i["document_id"] != did}
+    here = _id_maps(items)
+    away = _id_maps([i for i in store.list_items(pid) if i["document_id"] != did])
     doc_names = {d["id"]: d["name"] for d in store.list_documents(pid)}
     locks = {l["item_id"]: l for l in store.active_locks()}
     status_name = {s["id"]: s["name"] for s in cfg["statuses"]}
     prio_name = {s["id"]: s["name"] for s in cfg["priorities"]}
     type_name = {t["id"]: t["name"] for t in cfg["types"]}
     field_name = {f["id"]: f.get("name") or f["id"] for f in cfg.get("fields", [])}
+    files = parsed.get("files") or {}
+    sha_of = {}
+    atts = {}
+    for r in store.q("SELECT id, item_id, name, sha1 FROM attachments WHERE project_id=?", (pid,)):
+        sha_of[r["id"]] = r["sha1"]
+        atts.setdefault(r["item_id"], []).append(r)
+
+    def db_norm(t):  # anhang:ID -> bild:Prüfsumme
+        return store.ATT_REF.sub(lambda m: "(bild:%s)" % sha_of[int(m.group(1))] if int(m.group(1)) in sha_of else m.group(0), t or "")
+
+    def file_sha(path):
+        raw = _file_of(files, path)
+        return hashlib.sha1(raw).hexdigest() if raw is not None else None
+
+    def file_norm(t):  # Pfad im Archiv -> bild:Prüfsumme
+        def repl(m):
+            sha = None if m.group(2).startswith(("anhang:", "http:", "https:", "data:")) else file_sha(m.group(2))
+            return "![%s](bild:%s)" % (m.group(1), sha) if sha else m.group(0)
+        return IMG_FILE.sub(repl, t or "")
 
     def show(f, v):
         if f == "status":
@@ -1020,15 +1224,21 @@ def _reqif_diff(pid, did, parsed, spec_id):
             return ", ".join(v)
         return v
 
-    entries, used, mapped = [], {}, {}
+    todo, seen_oids = [], set()
     for e in spec["entries"]:
         o = parsed["objects"].get(e["oid"])
-        if o is None or e["oid"] in mapped:
+        if o is None or e["oid"] in seen_oids:
             continue
+        seen_oids.add(e["oid"])
         data = map_reqif_object(o, e["oid"], cfg, e["depth"], e["has_children"], parsed["attr_names"])
-        rid = str(data["fields"].get("reqif_id") or "")
-        it = by_key.get(rid.upper()) if rid else None
-        it = it or (by_rid.get(rid) if rid else None) or by_oid.get(e["oid"])
+        todo.append((e, data, str(data["fields"].get("reqif_id") or "")))
+    # für die ganze Datei und das ganze Projekt entscheiden, damit auch Links in andere Dokumente stimmen
+    every = [({"oid": oid}, map_reqif_object(o, oid, cfg, 1, False, parsed["attr_names"]), "") for oid, o in parsed["objects"].items()]
+    every = [(e, d, str(d["fields"].get("reqif_id") or "")) for e, d, _ in every]
+    mode = _match_mode(every, _id_maps(store.list_items(pid)))
+    entries, used, mapped = [], {}, {}
+    for e, data, rid in todo:
+        it = _find(here, rid, e["oid"], mode)
         ent = {"id": "o:" + e["oid"], "oid": e["oid"], "title": data["title"], "type": data["type"],
                "key": it["key"] if it else (rid or ""), "data": data}
         if it and it["id"] in used:
@@ -1044,13 +1254,21 @@ def _reqif_diff(pid, did, parsed, spec_id):
                 if f == "tags":
                     old, new = _tags(old), _tags(new)
                 elif f == "description":
-                    if new.strip() in (old.strip(), _norm_desc(old)):
+                    nn, oo = file_norm(new).strip(), db_norm(old)
+                    if nn in (oo.strip(), _norm_desc(oo)):
                         continue
                 else:
                     old, new = (old or "").strip(), (new or "").strip()
                 if old != new:
                     ent["changes"].append({"field": f, "label": FIELD_LABELS[f], "old": show(f, old), "new": show(f, new),
                                            "text": f == "description"})
+            in_text = {int(x) for x in store.ATT_REF.findall(it["description"] or "")}
+            old_imgs = sorted((a["sha1"], a["name"]) for a in atts.get(it["id"], []) if a["id"] not in in_text)
+            new_imgs = sorted((s, re.sub(r"^\d+_", "", unquote(p).rsplit("/", 1)[-1])) for p in data["images"]
+                              for s in [file_sha(p)] if s)
+            if [s for s, _ in old_imgs] != [s for s, _ in new_imgs]:
+                ent["changes"].append({"field": "images", "label": "Bilder (nicht im Text)",
+                                       "old": ", ".join(n for _, n in old_imgs), "new": ", ".join(n for _, n in new_imgs)})
             if data["type"] == "heading" and it["type"] == "heading" and data.get("level") != it["level"]:
                 ent["changes"].append({"field": "level", "label": "Ebene", "old": it["level"], "new": data["level"]})
             for k, v in data["fields"].items():
@@ -1063,14 +1281,18 @@ def _reqif_diff(pid, did, parsed, spec_id):
                 reason = "Wird gerade von %s bearbeitet" % lk["user"]
             elif ent["changes"]:
                 try:
-                    store._check_text_lock(store.get_item_row(it["id"]), _change_data(ent), cfg)
+                    row = store.get_item_row(it["id"])
+                    store._check_text_lock(row, _change_data(ent), cfg)
+                    if any(ch["field"] in ("images", "description") for ch in ent["changes"]) and (
+                            atts.get(it["id"]) or data["images"] or IMG_FILE.search(data.get("description") or "")):
+                        store._check_attach_lock(row, cfg)
                 except store.Forbidden as err:
                     reason = str(err).split(": ", 1)[-1]
             ent["kind"] = "blocked" if reason else ("changed" if ent["changes"] else "same")
             if reason:
                 ent["reason"] = reason
-        elif rid and rid.upper() in elsewhere:
-            other = elsewhere[rid.upper()]
+        elif _find(away, rid, e["oid"], mode):
+            other = _find(away, rid, e["oid"], mode)
             ent.update(kind="blocked", key=other["key"],
                        reason="Steht in „%s“ und wird hier nicht doppelt angelegt" % (doc_names.get(other["document_id"]) or "ohne Dokument"))
         else:
@@ -1083,20 +1305,63 @@ def _reqif_diff(pid, did, parsed, spec_id):
     pos = {i["id"]: n for n, i in enumerate(items)}
     seq = [pos[mapped[e["oid"]]] for e in entries if e.get("item_id") and e["oid"] in mapped]
     moved = len(seq) - _lis(seq)
-    # neue Links zwischen Elementen dieses Abgleichs
+    # neue Links dieses Abgleichs; das andere Ende darf auch in einem anderen Dokument des Projekts stehen
     key_of = {e["oid"]: (e["key"] or e["title"]) for e in entries}
+
+    def outside(oid):
+        o = parsed["objects"].get(oid)
+        rid = next((str(v) for k, v in (o["vals"].items() if o else []) if k.lower().strip() in ID_NAMES and v), "")
+        return _find(away, rid, oid, mode)
+
     links = []
     for s_oid, t_oid, rname in parsed["relations"]:
-        if s_oid in key_of and t_oid in key_of and s_oid != t_oid:
-            role = _reqif_role(cfg, rname)
-            s_id, t_id = mapped.get(s_oid), mapped.get(t_oid)
-            if s_id and t_id and store.q1("SELECT 1 FROM links WHERE source_id=? AND target_id=? AND role=?", (s_id, t_id, role)):
-                continue
-            links.append({"source": s_oid, "target": t_oid, "role": role, "label": "%s %s %s" % (
-                key_of[s_oid], next((r["name"] for r in cfg["link_roles"] if r["id"] == role), role), key_of[t_oid])})
+        if s_oid == t_oid or (s_oid not in key_of and t_oid not in key_of):
+            continue
+        s_out = None if s_oid in key_of else outside(s_oid)
+        t_out = None if t_oid in key_of else outside(t_oid)
+        if (s_oid not in key_of and not s_out) or (t_oid not in key_of and not t_out):
+            continue
+        role = _reqif_role(cfg, rname)
+        s_id = s_out["id"] if s_out else mapped.get(s_oid)
+        t_id = t_out["id"] if t_out else mapped.get(t_oid)
+        if s_id and t_id and store.q1("SELECT 1 FROM links WHERE source_id=? AND target_id=? AND role=?", (s_id, t_id, role)):
+            continue
+        links.append({"source": s_oid, "target": t_oid, "role": role,
+                      "source_id": s_out["id"] if s_out else None, "target_id": t_out["id"] if t_out else None,
+                      "label": "%s %s %s" % (s_out["key"] if s_out else key_of[s_oid],
+                                             next((r["name"] for r in cfg["link_roles"] if r["id"] == role), role),
+                                             t_out["key"] if t_out else key_of[t_oid])})
     return {"document": {"id": did, "name": doc["name"]}, "spec": {"id": spec["id"], "name": spec["name"]},
             "specs": [{"id": s["id"], "name": s["name"], "count": len(s["entries"])} for s in parsed["specs"]],
             "entries": entries, "removed": removed, "moved": moved, "links": links}
+
+
+def _id_maps(items):
+    return ({i["key"].upper(): i for i in items},
+            {str(i["fields"]["reqif_id"]): i for i in items if i["fields"].get("reqif_id")},
+            {str(i["fields"]["reqif_oid"]): i for i in items if i["fields"].get("reqif_oid")})
+
+
+def _find(maps, rid, oid, mode):
+    """Element zu einem Objekt der Datei. mode "key": zuerst über die Element-ID (eigener Export),
+    mode "reqif": zuerst über die beim früheren Import gespeicherte Kennung der Datei."""
+    by_key, by_rid, by_oid = maps
+    order = (("o", oid), ("r", rid), ("k", rid)) if mode == "reqif" else (("k", rid), ("r", rid), ("o", oid))
+    for kind, v in order:
+        if v:
+            hit = by_key.get(v.upper()) if kind == "k" else by_rid.get(v) if kind == "r" else by_oid.get(v)
+            if hit:
+                return hit
+    return None
+
+
+def _match_mode(todo, maps):
+    """Element-IDs und gespeicherte Datei-Kennungen können sich überschneiden (z. B. gleiches Präfix, beim Import neu
+    nummeriert). Gewählt wird die Zuordnung, bei der mehr Titel übereinstimmen."""
+    def score(mode):
+        return sum(1 for e, data, rid in todo for it in [_find(maps, rid, e["oid"], mode)]
+                   if it and it["title"].strip() == (data.get("title") or "").strip())
+    return "reqif" if score("reqif") > score("key") else "key"
 
 
 def _lis(seq):
@@ -1114,6 +1379,8 @@ def _change_data(ent):
     d, data = {}, ent["data"]
     for ch in ent["changes"]:
         f = ch["field"]
+        if f == "images":
+            continue
         if f.startswith("f:"):
             d.setdefault("fields_patch", {})[f[2:]] = data["fields"][f[2:]]
         else:
@@ -1162,12 +1429,22 @@ def reqif_apply(token, d, user):
         for e in res["entries"]:
             if e["id"] not in selected:
                 continue
+            files = pend["parsed"].get("files") or {}
             if e["kind"] == "changed":
-                store.update_item(e["item_id"], dict(_change_data(e), version=e["version"]), user, c)
+                ch = _change_data(e)
+                if any(x["field"] in ("images", "description") for x in e["changes"]):
+                    desc = _store_images(c, e["item_id"], e["data"].get("description"), e["data"]["images"], files, user, True)
+                    if "description" in ch:
+                        ch["description"] = desc
+                store.update_item(e["item_id"], dict(ch, version=e["version"]), user, c)
                 out["updated"] += 1
             elif e["kind"] == "new":
                 data = dict(e["data"], document_id=did, after="end")
-                mapped[e["oid"]] = store.create_item(pid, data, user, c, notify=False)["id"]
+                iid = mapped[e["oid"]] = store.create_item(pid, data, user, c, notify=False)["id"]
+                if files:
+                    desc = _store_images(c, iid, data.get("description"), data["images"], files, user, False)
+                    if desc != (data.get("description") or ""):
+                        c.execute("UPDATE items SET description=? WHERE id=?", (desc, iid))
                 out["created"] += 1
         gone = [e["item_id"] for e in res["removed"] if e["id"] in selected]
         if gone:
@@ -1202,7 +1479,7 @@ def reqif_apply(token, d, user):
             c.executemany("UPDATE items SET sort=? WHERE id=?", [(n, iid) for n, iid in enumerate(order)])
         if d.get("links"):
             for l in res["links"]:
-                s_id, t_id = mapped.get(l["source"]), mapped.get(l["target"])
+                s_id, t_id = l.get("source_id") or mapped.get(l["source"]), l.get("target_id") or mapped.get(l["target"])
                 if s_id and t_id and not c.execute("SELECT 1 FROM links WHERE source_id=? AND target_id=? AND role=?",
                                                    (s_id, t_id, l["role"])).fetchone():
                     store.create_link(s_id, t_id, l["role"], user, c)
@@ -1227,6 +1504,7 @@ h1.doc{font-size:28px;margin-bottom:4px}.sub{color:#64748b;margin-bottom:30px}
 .links{font-size:12px;color:#475569;margin-top:6px}
 table{border-collapse:collapse;margin:8px 0}td,th{border:1px solid #cbd5e1;padding:4px 8px;font-size:13px}
 pre{background:#f1f5f9;padding:8px;border-radius:4px;overflow:auto}
+img{max-width:100%;height:auto}.atts img{max-height:220px;margin:6px 8px 0 0;border:1px solid #e2e8f0;border-radius:4px}
 code{background:#f1f5f9;padding:1px 4px;border-radius:3px}
 blockquote{border-left:3px solid #cbd5e1;margin:6px 0;padding-left:10px;color:#475569}
 .fields{font-size:12px;margin-top:6px}.fields b{color:#475569}
@@ -1252,6 +1530,7 @@ def _doc_context(did):
 def export_document_html(did, auto_print=False):
     d, p, items, links = _doc_context(did)
     cfg = p["config"]
+    atts, cache = _atts_by_item(p["id"]), {}
     nums = outline_numbers(items)
     colors = {t["id"]: t.get("color") or "#2563eb" for t in cfg["types"]}
     e = html.escape
@@ -1286,6 +1565,9 @@ def export_document_html(did, auto_print=False):
             meta.append("Zuständig: " + it["assignee"])
         o.append('<div class="meta">%s</div>' % "".join("<span>%s</span>" % e(m) for m in meta))
         o.append(md_to_html(it["description"], True))
+        extra = _unreferenced(it, atts)
+        if extra:
+            o.append('<div class="atts">%s</div>' % "".join('<img alt=%s src="anhang:%d"/>' % (quoteattr(a["name"]), a["id"]) for a in extra))
         fl = [(f.get("name") or f["id"], it["fields"].get(f["id"])) for f in cfg.get("fields", []) if it["fields"].get(f["id"])]
         if fl:
             o.append('<div class="fields">%s</div>' % "<br/>".join("<b>%s:</b> %s" % (e(k), e(str(v))) for k, v in fl))
@@ -1297,12 +1579,16 @@ def export_document_html(did, auto_print=False):
     if auto_print:
         o.append("<script>window.onload=function(){window.print()}</script>")
     o.append("</body></html>")
-    return "".join(o)
+    return _embed_images("".join(o), cache)
 
 
 def export_document_md(did):
     d, p, items, links = _doc_context(did)
     cfg = p["config"]
+    atts, cache = _atts_by_item(p["id"]), {}
+
+    def img(t):  # eigene Bilder einbetten, damit die Datei für sich allein lesbar ist
+        return store.ATT_REF.sub(lambda m: "(%s)" % (_data_uri(int(m.group(1)), cache) or m.group(0)[1:-1]), t)
     nums = outline_numbers(items)
     o = ["# %s" % d["name"], "", "*%s (%s) – Stand %s*" % (p["name"], p["key"], time.strftime("%d.%m.%Y")), ""]
     if d["description"]:
@@ -1321,7 +1607,9 @@ def export_document_md(did):
             meta.append("Priorität: " + name_of(cfg["priorities"], it["priority"]))
         o += ["", "_%s_" % " · ".join(meta), ""]
         if it["description"]:
-            o += [it["description"], ""]
+            o += [img(it["description"]), ""]
+        for a in _unreferenced(it, atts):
+            o += ["![%s](%s)" % (a["name"], _data_uri(a["id"], cache) or "anhang:%d" % a["id"]), ""]
         if links.get(it["id"]):
             o += ["> " + "; ".join("%s %s" % (name_of(cfg["link_roles"], l["role"]), l["key"]) for l in links[it["id"]]), ""]
     return "\n".join(o)

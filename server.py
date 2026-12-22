@@ -248,7 +248,8 @@ def api_project_delete(req, pid):
 def api_project_items(req, pid):
     pid = int(pid)
     store.get_project(pid)
-    return {"items": store.list_items(pid), "links": store.project_links(pid), "seq": store.current_seq()}
+    return {"items": store.list_items(pid), "links": store.project_links(pid),
+            "attachments": store.list_attachments(pid), "seq": store.current_seq()}
 
 
 @route("POST", r"/api/projects/(\d+)/items")
@@ -279,7 +280,8 @@ def api_project_export(req, pid):
         return Response(exchange.export_csv(pid, None, req.query.get("sep", ";")), "text/csv; charset=utf-8",
                         filename=base + ".csv")
     if fmt == "reqif":
-        return Response(exchange.export_reqif(pid, None), "application/xml", filename=base + ".reqif")
+        data, ext, mime = exchange.export_reqif_package(pid, None)
+        return Response(data, mime, filename=base + "." + ext)
     raise BadRequest("Unbekanntes Format")
 
 
@@ -363,7 +365,8 @@ def api_document_export(req, did):
         return Response(exchange.export_csv(p["id"], d["id"], req.query.get("sep", ";")),
                         "text/csv; charset=utf-8", filename=base + ".csv")
     if fmt == "reqif":
-        return Response(exchange.export_reqif(p["id"], d["id"]), "application/xml", filename=base + ".reqif")
+        data, ext, mime = exchange.export_reqif_package(p["id"], d["id"])
+        return Response(data, mime, filename=base + "." + ext)
     if fmt == "print":
         return Response(exchange.export_document_html(d["id"], auto_print=True), "text/html; charset=utf-8")
     raise BadRequest("Unbekanntes Format")
@@ -431,6 +434,40 @@ def api_item_version(req, iid, hid):
 @route("POST", r"/api/items/(\d+)/versions/(\d+)/restore")
 def api_item_version_restore(req, iid, hid):
     return store.restore_version(int(iid), int(hid), req.user, req.json.get("version"))
+
+
+@route("GET", r"/api/items/(\d+)/attachments")
+def api_attachments(req, iid):
+    store.get_item_row(int(iid))
+    return store.list_attachments(item_id=int(iid))
+
+
+@route("POST", r"/api/items/(\d+)/attachments")
+def api_attachment_add(req, iid):
+    """Rohdaten im Body, Dateiname als Parameter ?name=…"""
+    return store.add_attachment(int(iid), req.query.get("name", ""), req.body, req.user)
+
+
+@route("POST", r"/api/items/(\d+)/attachments/copy")
+def api_attachment_copy(req, iid):
+    return store.copy_attachments(int(req.json.get("from") or 0), int(iid), req.user)
+
+
+@route("GET", r"/api/attachments/(\d+)")
+def api_attachment(req, aid):
+    a = store.get_attachment(int(aid))
+    # Bild-IDs werden nie wiederverwendet: der Browser darf es dauerhaft zwischenspeichern
+    h = {"Cache-Control": "private, max-age=31536000, immutable",
+         "Content-Security-Policy": "default-src 'none'; sandbox"}
+    if req.query.get("download"):
+        h["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(a["name"])
+    return Response(bytes(a["data"]), a["mime"], headers=h)
+
+
+@route("DELETE", r"/api/attachments/(\d+)")
+def api_attachment_delete(req, aid):
+    store.delete_attachment(int(aid), req.user)
+    return {"ok": True}
 
 
 @route("GET", r"/api/projects/(\d+)/trash")

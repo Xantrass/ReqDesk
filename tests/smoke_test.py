@@ -1,5 +1,5 @@
 """API-Smoke-Test: startet einen Server mit temporärer DB und prüft die Kernfunktionen."""
-import json, os, subprocess, sys, tempfile, time, urllib.request, http.cookiejar
+import io, json, os, struct, subprocess, sys, tempfile, time, urllib.request, http.cookiejar, zipfile, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PORT = 18765
@@ -22,6 +22,114 @@ def call(method, path, body=None, raw=None, expect=200):
         return json.loads(payload)
     except ValueError:
         return payload.decode("utf-8", "replace")
+
+
+def png(w, h, rgb):
+    """Kleines einfarbiges PNG."""
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def raw_get(path):
+    r = opener.open(BASE + path)
+    return r.status, r.headers, r.read()
+
+
+def check_attachments(pid):
+    """Bilder: hochladen, anzeigen, Papierkorb, Duplizieren, Textsperre, JSON, HTML, ReqIFz und Abgleich."""
+    doc = call("POST", "/api/projects/%d/documents" % pid, {"name": "Bilder"})
+    a1 = call("POST", "/api/projects/%d/items" % pid, {"document_id": doc["id"], "title": "Mit Bild im Text"})
+    a2 = call("POST", "/api/projects/%d/items" % pid, {"document_id": doc["id"], "title": "Mit losem Bild", "after": a1["id"]})
+    red, blue, green = png(3, 2, (255, 0, 0)), png(4, 4, (0, 0, 255)), png(2, 2, (0, 255, 0))
+    up = call("POST", "/api/items/%d/attachments?name=rot.png" % a1["id"], raw=red)
+    assert (up["width"], up["height"], up["mime"], up["name"]) == (3, 2, "image/png", "rot.png"), up
+    call("POST", "/api/items/%d/attachments?name=x.png" % a1["id"], raw=b"<svg onload=alert(1)>", expect=400)
+    st, hd, body = raw_get("/api/attachments/%d" % up["id"])
+    assert body == red and hd["Content-Type"] == "image/png" and "immutable" in hd["Cache-Control"] and "sandbox" in hd["Content-Security-Policy"]
+    call("PUT", "/api/items/%d" % a1["id"], {"description": "Vorher\n\n![Rot](anhang:%d)\n\nNachher" % up["id"]})
+    loose = call("POST", "/api/items/%d/attachments?name=blau.png" % a2["id"], raw=blue)
+    data = call("GET", "/api/projects/%d/items" % pid)
+    assert {a["id"] for a in data["attachments"]} >= {up["id"], loose["id"]}
+    det = call("GET", "/api/items/%d" % a1["id"])
+    assert [a["id"] for a in det["attachments"]] == [up["id"]] and any("attachments" in h["changes"] for h in det["history"])
+    # HTML-Export bettet Bilder ein
+    html_out = call("GET", "/api/documents/%d/export?format=html" % doc["id"])
+    assert html_out.count("data:image/png;base64,") == 2, "beide Bilder eingebettet"
+    # Duplizieren: Bilder werden mitkopiert, Verweise zeigen auf die Kopie
+    dup = call("POST", "/api/projects/%d/items" % pid, {"document_id": doc["id"], "title": "Kopie", "description": call("GET", "/api/items/%d" % a1["id"])["description"]})
+    call("POST", "/api/items/%d/attachments/copy" % dup["id"], {"from": a1["id"]})
+    dd = call("GET", "/api/items/%d" % dup["id"])
+    assert len(dd["attachments"]) == 1 and "(anhang:%d)" % dd["attachments"][0]["id"] in dd["description"]
+    # ReqIFz-Export und Abgleich mit dem eigenen Export: keine Scheinänderungen
+    z = opener.open(BASE + "/api/documents/%d/export?format=reqif" % doc["id"]).read()
+    assert z[:2] == b"PK"
+    names = zipfile.ZipFile(io.BytesIO(z)).namelist()
+    assert any(n.endswith(".reqif") for n in names) and sum(n.startswith("bilder/") for n in names) == 3, names
+    pv = call("POST", "/api/projects/%d/import?format=reqif&document_id=%d" % (pid, doc["id"]), raw=z)
+    assert all(e["kind"] == "same" for e in pv["entries"]) and not pv["removed"], [(e["key"], e.get("changes")) for e in pv["entries"] if e["kind"] != "same"]
+    # Geänderte Datei: Bild im Text getauscht, loses Bild ersetzt
+    zin = zipfile.ZipFile(io.BytesIO(z))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as zo:
+        for n in zin.namelist():
+            d = zin.read(n)
+            if n.startswith("bilder/%d_" % up["id"]):
+                d = green
+            if n.startswith("bilder/%d_" % loose["id"]):
+                d = red
+            zo.writestr(n, d)
+    pv = call("POST", "/api/projects/%d/import?format=reqif&document_id=%d" % (pid, doc["id"]), raw=out.getvalue())
+    changed = {e["key"]: [c["field"] for c in e["changes"]] for e in pv["entries"] if e["kind"] == "changed"}
+    assert changed == {a1["key"]: ["description"], a2["key"]: ["images"]}, changed
+    res = call("POST", "/api/reqif/%s/apply" % pv["token"], {"selected": [e["id"] for e in pv["entries"] if e["kind"] == "changed"]})
+    assert res["updated"] == 2
+    n1, n2 = call("GET", "/api/items/%d" % a1["id"]), call("GET", "/api/items/%d" % a2["id"])
+    # das Element übernimmt genau die Bilder der Datei: das alte rote Bild steht nirgends mehr und wird entfernt
+    assert len(n1["attachments"]) == 1 and "(anhang:%d)" % n1["attachments"][0]["id"] in n1["description"]
+    assert raw_get("/api/attachments/%d" % n1["attachments"][0]["id"])[2] == green
+    call("GET", "/api/attachments/%d" % up["id"], expect=404)
+    assert any(h["changes"].get("attachments", {}).get("old") == "rot.png" for h in n1["history"])
+    assert [raw_get("/api/attachments/%d" % a["id"])[2] for a in n2["attachments"]] == [red]
+    # ReqIFz als neue Dokumente importieren
+    p3 = call("POST", "/api/projects", {"key": "IMG", "name": "Bilder-Import"})
+    res = call("POST", "/api/projects/%d/import?format=reqif" % p3["id"], raw=z)
+    imp = call("GET", "/api/projects/%d/items" % p3["id"])
+    assert len(imp["attachments"]) == 3, imp["attachments"]
+    first = next(i for i in imp["items"] if i["title"] == "Mit Bild im Text")
+    ref = int(first["description"].split("(anhang:")[1].split(")")[0])
+    assert raw_get("/api/attachments/%d" % ref)[2] == red
+    # JSON-Export/-Import nimmt Bilder mit und stellt Verweise um
+    js = opener.open(BASE + "/api/projects/%d/export?format=json" % pid).read()
+    p4 = call("POST", "/api/projects/import?key=JIM&name=JSON-Bilder", raw=js)["project"]
+    ji = call("GET", "/api/projects/%d/items" % p4["id"])
+    jfirst = next(i for i in ji["items"] if i["title"] == "Mit Bild im Text")
+    jref = int(jfirst["description"].split("(anhang:")[1].split(")")[0])
+    assert jref in {a["id"] for a in ji["attachments"]} and raw_get("/api/attachments/%d" % jref)[2] == green
+    # Textsperre: im gesperrten Status keine Bilder hinzufügen oder entfernen
+    proj = call("GET", "/api/projects/%d" % pid)
+    cfg = proj["config"]
+    cfg["statuses"][1]["text_locked"] = True
+    call("PUT", "/api/projects/%d" % pid, {"config": cfg})
+    call("PUT", "/api/items/%d" % a2["id"], {"status": cfg["statuses"][1]["id"]})
+    call("POST", "/api/items/%d/attachments?name=g.png" % a2["id"], raw=green, expect=403)
+    call("DELETE", "/api/attachments/%d" % n2["attachments"][0]["id"], expect=403)
+    cfg["statuses"][1].pop("text_locked")
+    call("PUT", "/api/projects/%d" % pid, {"config": cfg})
+    # Entfernen
+    call("DELETE", "/api/attachments/%d" % n2["attachments"][0]["id"])
+    assert not call("GET", "/api/items/%d" % a2["id"])["attachments"]
+    # Papierkorb: Bilder kommen mit dem Element zurück, endgültiges Löschen entfernt sie
+    tid = call("DELETE", "/api/items/%d" % a1["id"])["trash_id"]
+    assert not [a for a in call("GET", "/api/projects/%d/items" % pid)["attachments"] if a["item_id"] == a1["id"]]
+    call("POST", "/api/trash/%d/restore" % tid)
+    assert [a["id"] for a in call("GET", "/api/items/%d" % a1["id"])["attachments"]] == [n1["attachments"][0]["id"]]
+    tid = call("DELETE", "/api/items/%d" % a1["id"])["trash_id"]
+    call("DELETE", "/api/trash/%d" % tid)
+    call("GET", "/api/attachments/%d" % n1["attachments"][0]["id"], expect=404)
+    print("Bilder: OK")
 
 
 def main():
@@ -281,6 +389,7 @@ def main():
         # Löschen
         call("DELETE", "/api/items/%d" % it["id"])
         call("GET", "/api/items/%d" % it["id"], expect=404)
+        check_attachments(pid)
         # CSRF
         req = urllib.request.Request(BASE + "/api/projects", data=b"{}", method="POST")
         try:
