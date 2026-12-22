@@ -125,6 +125,7 @@ label.chk { display: inline-flex; gap: 6px; align-items: center; cursor: pointer
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px; box-shadow: var(--shadow); }
 .card + .card { margin-top: 16px; }
 .grid { display: grid; gap: 16px; }
+.grid > .card + .card { margin-top: 0; } /* Abstand kommt im Raster vom gap, sonst rutschen Kacheln ab der zweiten nach unten */
 .grid.c2 { grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); }
 .grid.c3 { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
 .empty { padding: 40px; text-align: center; color: var(--text-2); }
