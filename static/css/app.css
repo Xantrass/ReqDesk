@@ -118,7 +118,7 @@ label.chk { display: inline-flex; gap: 6px; align-items: center; cursor: pointer
 .sidebar a.doc { padding-left: 42px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sidebar a.doc .cnt { margin-left: auto; color: var(--text-3); font-size: 11px; }
 
-.main { overflow: auto; min-width: 0; position: relative; }
+.main { overflow: auto; min-width: 0; position: relative; container: main / inline-size; }
 .page { padding: 20px 26px 60px; max-width: 1500px; }
 .page-head { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
 .page-head h1 { margin: 0; }
@@ -216,8 +216,11 @@ table.grid-t td.desc { color: var(--text-2); font-size: 12.5px; max-width: 420px
 .insert-line:hover { border-top: 2px solid var(--accent); }
 .doc-end { margin-top: 20px; display: flex; gap: 6px; flex-wrap: wrap; }
 
-.shell:has(.panel.open) .doc-layout { grid-template-columns: 0 minmax(0, 1fr); }
-.shell:has(.panel.open) .doc-outline { display: none; }
+/* Gliederung weicht der Eigenschaftsleiste nur, wenn daneben kein Platz mehr fürs Dokument bleibt (Wert wie RD.CRAMPED in app.js) */
+@container main (max-width: 779px) {
+  .shell:has(.panel.open) .doc-layout { grid-template-columns: 0 minmax(0, 1fr); }
+  .shell:has(.panel.open) .doc-outline { display: none; }
+}
 .shell.outline-open .doc-layout .doc-outline { display: block; position: absolute; left: 0; top: 0; bottom: 0; width: min(280px, 85vw); z-index: 20; box-shadow: 4px 0 18px rgba(0,0,0,.25); }
 .shell:has(.panel.open) .doc-paper { padding: 24px 28px 60px 36px; margin: 14px; }
 

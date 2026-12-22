@@ -172,10 +172,13 @@
     RD.$("#meBtn").textContent = S.user.display_name || S.user.username;
     RD.$("#logoutBtn").onclick = async () => { await RD.post("/api/logout"); location.hash = "#/"; location.reload(); };
     RD.$("#themeBtn").onclick = () => {
+      // Schaltet immer sichtbar um; entspricht das Ziel dem Systemthema, folgt die App wieder dem System
+      const sys = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
       const cur = localStorage.getItem("rd_theme") || "auto";
-      const next = { auto: "light", light: "dark", dark: "auto" }[cur];
-      localStorage.setItem("rd_theme", next); applyTheme();
-      RD.toast("Darstellung: " + { auto: "System", light: "Hell", dark: "Dunkel" }[next]);
+      const next = (cur === "auto" ? sys : cur) === "dark" ? "light" : "dark";
+      if (next === sys) localStorage.removeItem("rd_theme"); else localStorage.setItem("rd_theme", next);
+      applyTheme();
+      RD.toast("Darstellung: " + (next === "dark" ? "Dunkel" : "Hell") + (next === sys ? " (wie System)" : ""));
     };
     RD.$("#pending").onclick = () => { if (!RD.isEditing()) { S.pendingRefresh = false; showPending(false); RD.refresh(); } };
     RD.$("#projSel").onchange = (e) => { if (e.target.value) RD.go("#/p/" + e.target.value + "/docs"); else RD.go("#/"); };
@@ -203,9 +206,11 @@
     });
     addEventListener("resize", () => sh.classList.remove("side-open", "outline-open"));
   }
+  RD.CRAMPED = 780; // Mindestbreite für Gliederung + Dokument neben offener Eigenschaftsleiste (wie app.css)
+  const cramped = () => narrow() || (RD.$("#panel").classList.contains("open") && RD.$(".main").clientWidth < RD.CRAMPED);
   RD.toggleOutline = () => {
     const sh = shell();
-    if (narrow() || RD.$("#panel").classList.contains("open")) { sh.classList.remove("side-open"); sh.classList.toggle("outline-open"); }
+    if (cramped()) { sh.classList.remove("side-open"); sh.classList.toggle("outline-open"); }
     else localStorage.setItem("rd_outline", sh.classList.toggle("outline-off") ? "0" : "1");
   };
 
