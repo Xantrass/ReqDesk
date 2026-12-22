@@ -1,0 +1,22 @@
+[Unit]
+Description=ReqDesk Requirements-Management
+After=network.target
+
+[Service]
+Type=simple
+User=reqdesk
+Group=reqdesk
+WorkingDirectory=/opt/reqdesk
+ExecStart=/usr/bin/python3 /opt/reqdesk/server.py --host 0.0.0.0 --port 8080 --data /var/lib/reqdesk
+Restart=on-failure
+RestartSec=3
+# Härtung
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/reqdesk
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

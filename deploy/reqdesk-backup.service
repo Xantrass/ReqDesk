@@ -1,0 +1,13 @@
+[Unit]
+Description=ReqDesk Datensicherung
+
+[Service]
+Type=oneshot
+User=reqdesk
+Group=reqdesk
+ExecStart=/bin/sh /opt/reqdesk/deploy/backup.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/reqdesk
