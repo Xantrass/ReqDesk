@@ -45,7 +45,7 @@ Dann <http://localhost:8080> öffnen. Beim ersten Aufruf legst du das Administra
 
 ## Installation auf einer Proxmox-VM (Debian/Ubuntu)
 
-1. Ordner auf die VM kopieren, z. B. `scp -r PolarionC user@vm:/tmp/reqdesk`
+1. Ordner auf die VM kopieren, z. B. `scp -r ReqDesk user@vm:/tmp/reqdesk`
 2. Auf der VM:
    ```sh
    cd /tmp/reqdesk
