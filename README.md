@@ -1,6 +1,6 @@
 # ReqDesk – schlankes Requirements-Management für den Privatgebrauch
 
-ReqDesk ist eine kleine, selbst gehostete Web-App zum Erfassen, Strukturieren, Verlinken und Nachverfolgen von Anforderungen, angelehnt an die Arbeitsweise von Tools wie Polarion (LiveDocs, Work Items, Traceability).
+ReqDesk ist eine kleine, selbst gehostete Web-App zum Erfassen, Strukturieren, Verlinken und Nachverfolgen von Anforderungen, angelehnt an die Arbeitsweise gängiger Requirements-Management-Tools (Live-Dokumente, Work Items, Traceability).
 
 - **Keine Abhängigkeiten:** nur Python ≥ 3.9 (Standardbibliothek) und SQLite. Kein Docker, kein `pip install`, kein Node.
 - **Schlank:** ~30–40 MB RAM im Leerlauf, Start in < 1 s. Läuft problemlos in einer kleinen Proxmox-VM oder einem LXC-Container (1 vCPU, 256–512 MB RAM).
@@ -11,7 +11,7 @@ ReqDesk ist eine kleine, selbst gehostete Web-App zum Erfassen, Strukturieren, V
 | Bereich | Was geht |
 |---|---|
 | **Projekte** | Mehrere Projekte mit eigenem ID-Präfix (`SYS-1`, `SYS-2` …) und eigener Konfiguration |
-| **Dokumentansicht** | LiveDoc-artig: nummerierte Überschriften (1, 1.1 …), Gliederung, Inline-Bearbeitung per Doppelklick, Einfügen/Verschieben/Ein- und Ausrücken (ganze Kapitel), Filter im Dokument, Tastaturbedienung |
+| **Dokumentansicht** | Wie ein lebendes Dokument: nummerierte Überschriften (1, 1.1 …), Gliederung, Inline-Bearbeitung per Doppelklick, Einfügen/Verschieben/Ein- und Ausrücken (ganze Kapitel), Filter im Dokument, Tastaturbedienung |
 | **Tabellenansicht** | Filter (Text, Typ, Status, Priorität, Dokument, Zuständig, Links/ohne Links/verdächtig), Sortierung, Spaltenauswahl, Status/Priorität direkt in der Zelle ändern, Mehrfachauswahl mit Sammelaktionen, CSV der gefilterten Ansicht |
 | **Gespeicherte Ansichten** | Filter, Sortierung und Spalten der Tabelle unter einem Namen speichern; für alle im Projekt, auch per Link aufrufbar (`?view=…`) |
 | **Papierkorb** | Gelöschte Elemente und Dokumente mit Links, Kommentaren und Baselines zurückholen; endgültig löschen nur Administratoren |
@@ -26,7 +26,7 @@ ReqDesk ist eine kleine, selbst gehostete Web-App zum Erfassen, Strukturieren, V
 | **Traceability** | Matrix (Zeilen/Spalten nach Typ und Dokument, Links per Klick anlegen/entfernen), Abdeckungsregeln, Ad-hoc-Lückenanalyse, Trace-Baum (ein- und ausgehend), Liste verdächtiger Links |
 | **Statistiken** | Kennzahlen, Verteilung nach Status/Typ/Priorität/Dokument/Zuständigen/Linkrollen, Abdeckung, Aktivität der letzten 12 Wochen, letzte Änderungen (Balken klicken → gefilterte Tabelle) |
 | **Baselines** | Eingefrorene Dokumentstände ansehen und mit dem aktuellen Stand vergleichen |
-| **Import** | CSV (Excel, Trennzeichen und Kodierung werden erkannt, Aktualisieren über ID), ReqIF / ReqIFz (DOORS, Polarion, Jama, codebeamer …), ReqDesk-JSON |
+| **Import** | CSV (Excel, Trennzeichen und Kodierung werden erkannt, Aktualisieren über ID), ReqIF / ReqIFz (Austausch mit gängigen Requirements-Management-Tools), ReqDesk-JSON |
 | **ReqIF-Abgleich** | ReqIF-Datei mit einem bestehenden Dokument abgleichen: geänderte, neue und fehlende Elemente sowie die Reihenfolge vorher prüfen, einzeln auswählen und in einem Schritt übernehmen (vorher automatisch eine Baseline) |
 | **Export** | Projekt: JSON (verlustfrei, mit Bildern), ReqIF, CSV · Dokument: HTML (auch für Word), Druck/PDF, Markdown, CSV, ReqIF · Bilder sind in HTML und Markdown eingebettet; mit Bildern wird ReqIF zum ReqIFz-Archiv |
 | **Mehrbenutzer (eingeschränkt)** | Benutzerkonten, Live-Aktualisierung (Polling alle 4 s), Bearbeitungssperren pro Element (🔒 „wird gerade von X bearbeitet“), Konflikterkennung über Versionsnummern |

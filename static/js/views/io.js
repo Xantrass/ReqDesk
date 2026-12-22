@@ -134,7 +134,7 @@
             <div class="muted small">Exportiert alle Dokumente und Elemente des Projekts.</div>
             <div class="row wrap">
               <button class="btn" data-pexp="json" title="Verlustfrei inkl. Konfiguration, Links und Kommentaren – ideal als Sicherung oder zum Umziehen">⭳ JSON (vollständig)</button>
-              <button class="btn" data-pexp="reqif" title="Austauschformat für DOORS, Polarion, Jama, codebeamer, ReqIF Studio …">⭳ ReqIF</button>
+              <button class="btn" data-pexp="reqif" title="Austauschformat für gängige Requirements-Management-Tools">⭳ ReqIF</button>
               <button class="btn" data-pexp="csv" title="Tabellarisch für Excel/LibreOffice">⭳ CSV (Excel)</button>
             </div>
             <label class="small muted row">CSV-Trennzeichen <select id="csvSep" style="min-height:26px"><option value=";">Semikolon (Excel DE)</option><option value=",">Komma</option><option value="tab">Tabulator</option></select></label>

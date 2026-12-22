@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-ReqDesk: a small self-hosted requirements-management web app (Polarion-like: LiveDocs, work items, traceability, baselines, ReqIF exchange). UI, README, error messages and all user communication are **German**.
+ReqDesk: a small self-hosted requirements-management web app (modeled on common requirements-management tools: live documents, work items, traceability, baselines, ReqIF exchange). Don't name specific commercial tools in README or UI. UI, README, error messages and all user communication are **German**.
 
 Hard constraints from the owner:
 - **Python ≥ 3.9 standard library only** + SQLite. No pip packages, no Node, no build step, no CDN.
