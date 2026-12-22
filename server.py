@@ -27,6 +27,9 @@ from store import ApiError, BadRequest, Forbidden, NotFound, Unauthorized
 VERSION = "1.0.0"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
+# Debian kennt diese Endungen je nach Version nicht
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("image/x-icon", ".ico")
 COOKIE = "rd_session"
 MAX_BODY = 64 * 1024 * 1024
 VERBOSE = False
