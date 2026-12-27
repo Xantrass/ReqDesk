@@ -6,6 +6,20 @@ ReqDesk ist eine kleine, selbst gehostete Web-App zum Erfassen, Strukturieren, V
 - **Schlank:** ~30–40 MB RAM im Leerlauf, Start in < 1 s. Läuft problemlos in einer kleinen Proxmox-VM oder einem LXC-Container (1 vCPU, 256–512 MB RAM).
 - **Schnell:** 5 000 Elemente werden in ~60 ms geladen (≈ 120 KB komprimiert übers Netz).
 
+## Einblicke
+
+**Dokumentansicht** mit Gliederung, Inline-Bearbeitung und Detailbereich
+
+![Dokumentansicht: links die Gliederung, in der Mitte das Lastenheft, rechts die Eigenschaften des gewählten Elements](screenshots/dokument.png)
+
+**Tabellenansicht** mit Filtern, Spaltenauswahl und direkter Änderung von Status und Priorität
+
+![Tabellenansicht: Liste der Testfälle mit Status, Priorität, Dokument und Anzahl der Links](screenshots/tabelle.png)
+
+**Traceability-Matrix** zwischen Anforderungen und Testfällen
+
+![Traceability-Matrix: Anforderungen als Zeilen, Testfälle als Spalten, Pfeile markieren Links](screenshots/traceability.png)
+
 ## Funktionen
 
 | Bereich | Was geht |
